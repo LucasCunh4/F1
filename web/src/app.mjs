@@ -23,6 +23,7 @@ import {
 import { createRealtimeClient } from './connection.mjs';
 import { buildIsolatedDemoState } from './demo-data.mjs';
 import { renderPositionDistributionSvg, renderPerformanceEvolutionSvg } from './charts.mjs';
+import { compressImageForVision } from './image-utils.mjs';
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -113,11 +114,14 @@ const uiState = {
   roundDetailTab: 'RACE', // 'RACE' | 'QUALIFYING'
   leagueModalOpen: false,
 
-  // Aba 4: Enviar resultado
+  // Aba 4: Enviar resultado + Gemini Vision
   submitRoundId: '',
   submitCaptureScope: 'RACE',
-  visionPhotos: [null, null], // [{ file, url, name, mimeType, sizeBytes, width, height }]
-  visionFeedback: null,
+  visionPhotos: [null, null], // [{ url, base64Data, name, mimeType, originalBytes, sizeBytes, width, height }]
+  visionCompressingSlot: null,
+  visionAnalyzing: false,
+  visionError: '',
+  visionSummary: null,
   manualEditorOpen: false,
   manualSessionMode: 'FULL', // 'FULL' | 'QUALIFYING_ONLY'
   manualRows: [] // 20 linhas editáveis
@@ -890,7 +894,7 @@ function renderStatsView() {
 }
 
 /* ==========================================================================
-   4. TELA ENVIAR RESULTADO (UPLOAD DE ATÉ 2 FOTOS + CONFERÊNCIA OFICIAL)
+   4. TELA ENVIAR RESULTADO (GEMINI VISION + GRADE DE CONFERÊNCIA OFICIAL)
    ========================================================================== */
 function renderSubmitView() {
   const container = document.getElementById('view-submit');
@@ -904,7 +908,7 @@ function renderSubmitView() {
     container.innerHTML = `
       <div class="section-header">
         <div>
-          <span class="section-kicker">ENVIO E CONFERÊNCIA DE RESULTADOS</span>
+          <span class="section-kicker">LEITURA POR IA &amp; CONFERÊNCIA</span>
           <h2 class="section-title">Enviar Resultado da Etapa</h2>
         </div>
       </div>
@@ -918,9 +922,11 @@ function renderSubmitView() {
   }
 
   const selectedCount = uiState.visionPhotos.filter(Boolean).length;
+  const reviewRowsCount = uiState.manualRows.filter((r) => r.needsReview).length;
 
   const slotsHtml = [0, 1].map((slotIdx) => {
     const photo = uiState.visionPhotos[slotIdx];
+    const isCompressing = uiState.visionCompressingSlot === slotIdx;
     const slotTitle = slotIdx === 0
       ? 'Imagem 1 · Parte Superior do Grid (ex.: 1º ao 10º)'
       : 'Imagem 2 · Parte Inferior do Grid (Opcional · ex.: 11º ao 20º)';
@@ -929,26 +935,37 @@ function renderSubmitView() {
       <div class="upload-slot-card ${photo ? 'has-image' : ''}">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
           <strong style="font-size:0.86rem">${slotTitle}</strong>
-          <span class="season-tag">${photo ? `${(photo.sizeBytes / 1024).toFixed(0)} KB` : `SLOT ${slotIdx + 1}/${MAX_VISION_IMAGES}`}</span>
+          <span class="season-tag">
+            ${isCompressing
+              ? 'COMPRIMINDO...'
+              : photo
+                ? `${(photo.sizeBytes / 1024).toFixed(0)} KB · JPEG`
+                : `SLOT ${slotIdx + 1}/${MAX_VISION_IMAGES}`}
+          </span>
         </div>
 
-        ${photo ? `
+        ${isCompressing ? `
+          <div class="upload-preview-frame" style="flex-direction:column;gap:8px;padding:14px;text-align:center">
+            <span class="vision-spinner"></span>
+            <span style="font-size:0.8rem;color:var(--text-secondary)">Otimizando imagem via canvas (máx. 1600px)...</span>
+          </div>
+        ` : photo ? `
           <div class="upload-preview-frame">
             <img src="${escapeHtml(photo.url)}" alt="Pré-visualização da captura ${slotIdx + 1}">
           </div>
-          <div style="font-size:0.76rem;color:var(--text-secondary);display:flex;justify-content:space-between">
-            <span>${escapeHtml(photo.name)}</span>
-            <span class="tabular">${photo.width && photo.height ? `${photo.width}×${photo.height}px` : photo.mimeType}</span>
+          <div style="font-size:0.76rem;color:var(--text-secondary);display:flex;justify-content:space-between;gap:8px">
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(photo.name)}</span>
+            <span class="tabular" style="flex-shrink:0">${photo.width}×${photo.height}px</span>
           </div>
           <div class="upload-actions-row">
             <label class="btn btn-xs btn-secondary" for="galleryInput-${slotIdx}">Substituir (Galeria)</label>
             <label class="btn btn-xs btn-secondary" for="cameraInput-${slotIdx}">Nova Foto (Câmera)</label>
-            <button type="button" class="btn btn-xs btn-danger" data-action="remove-vision-photo" data-slot="${slotIdx}">Remover</button>
+            <button type="button" class="btn btn-xs btn-danger" data-action="remove-vision-photo" data-slot="${slotIdx}" ${uiState.visionAnalyzing ? 'disabled' : ''}>Remover</button>
           </div>
         ` : `
           <div class="upload-preview-frame" style="flex-direction:column;gap:6px;padding:14px;text-align:center">
             <span style="font-size:1.5rem">📸</span>
-            <span style="font-size:0.8rem;color:var(--text-muted)">Selecione captura da tela de resultados do F1 25</span>
+            <span style="font-size:0.8rem;color:var(--text-muted)">Selecione ou fotografe a tela de resultados do F1 25</span>
           </div>
           <div class="upload-actions-row">
             <label class="btn btn-sm btn-secondary" style="flex:1" for="galleryInput-${slotIdx}">Escolher da Galeria</label>
@@ -956,15 +973,51 @@ function renderSubmitView() {
           </div>
         `}
 
-        <input id="galleryInput-${slotIdx}" type="file" accept="image/*" class="hidden" data-vision-slot="${slotIdx}">
-        <input id="cameraInput-${slotIdx}" type="file" accept="image/*" capture="environment" class="hidden" data-vision-slot="${slotIdx}">
+        <input id="galleryInput-${slotIdx}" type="file" accept="image/*" class="hidden" data-vision-slot="${slotIdx}" ${uiState.visionAnalyzing ? 'disabled' : ''}>
+        <input id="cameraInput-${slotIdx}" type="file" accept="image/*" capture="environment" class="hidden" data-vision-slot="${slotIdx}" ${uiState.visionAnalyzing ? 'disabled' : ''}>
       </div>
     `;
   }).join('');
 
+  const visionSummaryHtml = uiState.visionSummary
+    ? `
+      <div class="vision-summary-box ${uiState.visionSummary.warnings?.length ? 'has-warnings' : ''}" style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <div>
+            <strong style="color:${uiState.visionSummary.warnings?.length ? 'var(--amber)' : 'var(--emerald)'};font-size:0.88rem">
+              ${uiState.visionSummary.warnings?.length ? '⚠️ Leitura concluída com itens para revisão' : '✓ Leitura por IA concluída com sucesso'}
+            </strong>
+            <div style="font-size:0.77rem;color:var(--text-secondary);margin-top:2px">
+              ${uiState.visionSummary.extractedCount}/20 pilotos extraídos · Modelo <span class="tabular">${escapeHtml(uiState.visionSummary.model)}</span> · Imagens descartadas da memória
+            </div>
+          </div>
+          ${reviewRowsCount > 0 ? `
+            <button type="button" class="btn btn-xs btn-outline" data-action="dismiss-all-row-warnings">
+              Marcar ${reviewRowsCount} alerta(s) como conferidos
+            </button>
+          ` : ''}
+        </div>
+        ${uiState.visionSummary.generalNotes ? `
+          <p style="margin:6px 0 0;font-size:0.79rem;color:var(--text-secondary)">
+            Observação da IA: ${escapeHtml(uiState.visionSummary.generalNotes)}
+          </p>
+        ` : ''}
+        ${uiState.visionSummary.warnings?.length ? `
+          <ul class="vision-warnings-list">
+            ${uiState.visionSummary.warnings.map((w) => `
+              <li class="vision-warning-item sev-${escapeHtml(w.severity || 'warning')}">${escapeHtml(w.message)}</li>
+            `).join('')}
+          </ul>
+        ` : ''}
+      </div>
+    `
+    : '';
+
   const manualGridHtml = uiState.manualEditorOpen
     ? `
       <form id="manualResultForm" style="margin-top:14px">
+        ${visionSummaryHtml}
+
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
           <div class="segmented-control">
             <button type="button" class="seg-btn ${uiState.manualSessionMode === 'FULL' ? 'active' : ''}" data-action="set-manual-mode" data-mode="FULL">
@@ -974,7 +1027,7 @@ function renderSubmitView() {
               Apenas Grid de Largada (Qualifying)
             </button>
           </div>
-          <span style="font-size:0.78rem;color:var(--text-muted)">Pontuação recalculada automaticamente pelo módulo central</span>
+          <span style="font-size:0.78rem;color:var(--text-muted)">Use ↑/↓ para ajustar posições rapidamente no celular</span>
         </div>
 
         <div class="manual-grid-list">
@@ -990,10 +1043,15 @@ function renderSubmitView() {
               : { totalPoints: 0, fastestLapPoints: 0 };
 
             const selectedDriver = driversMap[row.driverId];
+            const rowHasWarning = Boolean(row.needsReview);
+            const rowNotes = Array.isArray(row.warningMessages) && row.warningMessages.length > 0
+              ? row.warningMessages.join(' · ')
+              : (row.notes || '');
 
             return `
-              <div class="manual-grid-row" style="border-left:3px solid ${escapeHtml(selectedDriver?.teamColor || '#666')}">
+              <div class="manual-grid-row ${rowHasWarning ? 'needs-review' : ''}" style="border-left:3px solid ${escapeHtml(selectedDriver?.teamColor || '#666')}">
                 <div class="pos-badge ${posNumber <= 3 ? `pos-${posNumber}` : ''}">${posNumber}º</div>
+
                 <select class="select-control" style="padding:7px 9px;font-size:0.84rem" data-manual-field="driverId" data-row-idx="${idx}" aria-label="Piloto na posição ${posNumber}">
                   ${data.drivers.map((d) => `
                     <option value="${escapeHtml(d.id)}" ${d.id === row.driverId ? 'selected' : ''}>
@@ -1002,6 +1060,11 @@ function renderSubmitView() {
                   `).join('')}
                 </select>
 
+                <div class="row-move-btns">
+                  <button type="button" class="row-move-btn" data-action="move-manual-row" data-row-idx="${idx}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} title="Subir uma posição" aria-label="Subir piloto da posição ${posNumber}">↑</button>
+                  <button type="button" class="row-move-btn" data-action="move-manual-row" data-row-idx="${idx}" data-dir="1" ${idx === uiState.manualRows.length - 1 ? 'disabled' : ''} title="Descer uma posição" aria-label="Descer piloto da posição ${posNumber}">↓</button>
+                </div>
+
                 <div class="manual-row-controls">
                   ${uiState.manualSessionMode === 'FULL' ? `
                     <input
@@ -1009,7 +1072,7 @@ function renderSubmitView() {
                       min="1"
                       max="20"
                       placeholder="Largada (1-20)"
-                      value="${escapeHtml(row.qualifyingPosition)}"
+                      value="${escapeHtml(row.qualifyingPosition ?? '')}"
                       class="input-control tabular"
                       style="padding:7px 8px;font-size:0.82rem"
                       data-manual-field="qualifyingPosition"
@@ -1027,17 +1090,32 @@ function renderSubmitView() {
                       ${previewCalc.totalPoints} pts
                     </div>
                   ` : `
-                    <span style="grid-column:1/-1;font-size:0.76rem;color:var(--text-muted)">
-                      ${posNumber === 1 ? '⚡ POLE POSITION (0 pts)' : `${posNumber}ª posição no grid de largada`}
+                    <span style="grid-column:1/-1;font-size:0.76rem;color:var(--text-muted);display:flex;justify-content:space-between;align-items:center">
+                      <span>${posNumber === 1 ? '⚡ POLE POSITION (0 pts)' : `${posNumber}ª posição no grid de largada`}</span>
+                      ${row.aiExtracted ? `<span class="ai-meta-chip">IA ${Math.round((row.confidence || 1) * 100)}%${row.deduplicated ? ' · 2 fotos' : ''}</span>` : ''}
                     </span>
                   `}
                 </div>
+
+                ${rowHasWarning ? `
+                  <div class="manual-row-note">
+                    <span>⚠️ ${escapeHtml(rowNotes || 'Revise o piloto e o status desta posição.')}</span>
+                    <button type="button" class="btn btn-xs btn-outline" data-action="dismiss-row-warning" data-row-idx="${idx}">✓ Conferido</button>
+                  </div>
+                ` : (row.aiExtracted && row.deduplicated && uiState.manualSessionMode === 'FULL' ? `
+                  <div style="grid-column:1/-1;display:flex;justify-content:flex-end">
+                    <span class="ai-meta-chip">Deduplicado nas 2 fotos · ${Math.round((row.confidence || 1) * 100)}%</span>
+                  </div>
+                ` : '')}
               </div>
             `;
           }).join('')}
         </div>
 
-        <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap">
+        <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+          <span style="font-size:0.78rem;color:var(--text-secondary)">
+            ${reviewRowsCount > 0 ? `⚠️ ${reviewRowsCount} posição(ões) marcada(s) para revisão.` : '✓ Grade pronta para confirmação oficial.'}
+          </span>
           <button type="submit" class="btn btn-primary" ${uiState.demoMode ? 'disabled title="Desative o Modo Demo para gravar no banco oficial"' : ''}>
             Confirmar e Salvar Resultado Oficial
           </button>
@@ -1049,17 +1127,17 @@ function renderSubmitView() {
   container.innerHTML = `
     <div class="section-header">
       <div>
-        <span class="section-kicker">CAPTURA DE TELA &amp; CONFERÊNCIA</span>
+        <span class="section-kicker">GEMINI VISION &amp; CONFERÊNCIA</span>
         <h2 class="section-title">Enviar Resultado da Etapa</h2>
       </div>
     </div>
 
-    <!-- Seleção de Etapa e Tipo de Sessão -->
+    <!-- Seleção de Etapa e Captura por Imagem -->
     <div class="card">
       <div class="form-row cols-3">
         <div class="field-group">
           <label class="field-label" for="submitRoundSelect">Etapa / Circuito do Campeonato</label>
-          <select id="submitRoundSelect" class="select-control">
+          <select id="submitRoundSelect" class="select-control" ${uiState.visionAnalyzing ? 'disabled' : ''}>
             ${rounds.map((r) => `
               <option value="${escapeHtml(r.id)}" ${r.id === uiState.submitRoundId ? 'selected' : ''}>
                 Etapa ${r.roundNumber} — ${escapeHtml(r.circuit?.flag || '🏁')} ${escapeHtml(r.circuit?.grandPrix || 'Etapa')} (${formatRoundStatus(r.status).label})
@@ -1069,7 +1147,7 @@ function renderSubmitView() {
         </div>
         <div class="field-group">
           <label class="field-label" for="submitScopeSelect">Sessão Capturada</label>
-          <select id="submitScopeSelect" class="select-control">
+          <select id="submitScopeSelect" class="select-control" ${uiState.visionAnalyzing ? 'disabled' : ''}>
             ${VISION_CAPTURE_SCOPES.map((sc) => `
               <option value="${escapeHtml(sc.id)}" ${sc.id === uiState.submitCaptureScope ? 'selected' : ''}>
                 ${escapeHtml(sc.label)}
@@ -1078,7 +1156,7 @@ function renderSubmitView() {
           </select>
         </div>
         <div class="field-group">
-          <span class="field-label">Fotos Selecionadas</span>
+          <span class="field-label">Fotos Prontas</span>
           <div class="input-control tabular" style="text-align:center;font-weight:800">
             ${selectedCount} / ${MAX_VISION_IMAGES}
           </div>
@@ -1090,43 +1168,57 @@ function renderSubmitView() {
         ${slotsHtml}
       </div>
 
-      <div class="pipeline-box">
-        <strong style="color:var(--text-primary)">Arquitetura de Leitura por IA (Preparada para Gemini Vision — Etapa 2)</strong>
-        <p style="margin:4px 0 0">
-          Nesta 1ª etapa do projeto, a interface de captura/pré-visualização, a deduplicação entre 2 imagens (ex.: piloto repetido na divisão do grid) e o descarte imediato em memória (zero imagens no SQLite) já estão estruturados, sem simular leitura falsa de IA.
-        </p>
-        <ol>
-          ${VISION_PIPELINE_STEPS.map((step) => `<li>${escapeHtml(step)}</li>`).join('')}
-        </ol>
-      </div>
+      ${uiState.visionAnalyzing ? `
+        <div class="vision-loading-panel" role="status" aria-live="polite">
+          <span class="vision-spinner"></span>
+          <div>
+            <strong style="display:block;font-size:0.9rem;color:var(--text-primary)">Analisando imagens com IA...</strong>
+            <span style="font-size:0.79rem;color:var(--text-secondary)">
+              Reconhecendo pilotos de 2025, status de chegada, volta mais rápida e deduplicando posições no Gemini Vision.
+            </span>
+          </div>
+        </div>
+      ` : ''}
 
-      ${uiState.visionFeedback ? `
-        <div class="card" style="margin-top:12px;background:var(--surface-2);border-color:rgba(0,210,190,0.35)">
-          <strong style="color:var(--teal-fl);font-size:0.86rem">✓ ${escapeHtml(uiState.visionFeedback.title)}</strong>
-          <p style="margin:4px 0 0;font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(uiState.visionFeedback.message)}</p>
+      ${uiState.visionError ? `
+        <div class="vision-error-box" role="alert">
+          <strong style="display:block;margin-bottom:3px">Não foi possível concluir a leitura automática</strong>
+          <span>${escapeHtml(uiState.visionError)}</span>
         </div>
       ` : ''}
 
       <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <span style="font-size:0.78rem;color:var(--text-muted)">Formatos aceitos: JPG, PNG, WEBP, HEIC (até 10 MB por foto).</span>
-        <button id="validateVisionContractBtn" type="button" class="btn btn-primary" ${selectedCount === 0 ? 'disabled' : ''}>
-          Validar Capturas para Pipeline Gemini Vision
+        <span style="font-size:0.77rem;color:var(--text-muted)">
+          Compressão automática JPEG (~1600px) no aparelho · Descarte imediato no servidor (sem salvar fotos).
+        </span>
+        <button
+          id="analyzeVisionBtn"
+          type="button"
+          class="btn btn-primary"
+          ${selectedCount === 0 || uiState.visionAnalyzing || uiState.visionCompressingSlot !== null || uiState.demoMode ? 'disabled' : ''}
+          ${uiState.demoMode ? 'title="Desative o Modo Demo para usar a leitura por IA no servidor oficial"' : ''}
+        >
+          ${uiState.visionAnalyzing
+            ? 'Analisando imagens com IA...'
+            : uiState.demoMode
+              ? 'IA disponível no Campeonato Oficial'
+              : 'Ler Resultado com IA (Gemini Vision)'}
         </button>
       </div>
     </div>
 
-    <!-- Lançamento / Conferência Oficial Direta no Banco SQLite -->
-    <div class="card">
+    <!-- Grade de Conferência e Lançamento Oficial no Banco SQLite -->
+    <div id="conferenceSectionCard" class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div>
-          <span class="section-kicker">GRAVAÇÃO TRANSACIONAL NO BANCO OFICIAL</span>
-          <h3 style="margin:2px 0 0;font-size:1.05rem">Conferência e Registro Oficial da Etapa (20 Pilotos)</h3>
+          <span class="section-kicker">CONFERÊNCIA HUMANA &amp; LANÇAMENTO OFICIAL</span>
+          <h3 style="margin:2px 0 0;font-size:1.05rem">Grade Editável da Etapa (20 Pilotos)</h3>
           <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-secondary)">
-            Registre ou edite manualmente o resultado oficial da etapa selecionada com cálculo imediato de pontos, volta mais rápida e atualização em tempo real.
+            Preenchida automaticamente pela leitura por IA ou disponível manualmente sem foto. Ao confirmar, atualiza o campeonato em tempo real.
           </p>
         </div>
         <button type="button" class="btn btn-sm btn-secondary" data-action="toggle-manual-editor">
-          ${uiState.manualEditorOpen ? 'Recolher Grade' : 'Abrir Grade de Conferência'}
+          ${uiState.manualEditorOpen ? 'Recolher Grade' : 'Preencher / Editar Manualmente'}
         </button>
       </div>
       ${manualGridHtml}
@@ -1487,26 +1579,24 @@ async function handleVisionFileSelected(slotIdx, file) {
   if (previous?.url) {
     URL.revokeObjectURL(previous.url);
   }
-  const objectUrl = URL.createObjectURL(file);
-
-  const dims = await new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
-    img.onerror = () => resolve({ width: 0, height: 0 });
-    img.src = objectUrl;
-  });
-
-  uiState.visionPhotos[slotIdx] = {
-    file,
-    url: objectUrl,
-    name: file.name || `captura-${slotIdx + 1}.jpg`,
-    mimeType: file.type || 'image/jpeg',
-    sizeBytes: file.size || 0,
-    width: dims.width,
-    height: dims.height
-  };
-  uiState.visionFeedback = null;
+  uiState.visionPhotos[slotIdx] = null;
+  uiState.visionCompressingSlot = slotIdx;
+  uiState.visionError = '';
   renderActiveTab();
+
+  try {
+    const compressed = await compressImageForVision(file, {
+      maxDimension: 1600,
+      quality: 0.82
+    });
+    uiState.visionPhotos[slotIdx] = compressed;
+  } catch (err) {
+    uiState.visionError = err?.message || 'Não foi possível preparar a imagem selecionada.';
+    showToast(uiState.visionError);
+  } finally {
+    uiState.visionCompressingSlot = null;
+    renderActiveTab();
+  }
 }
 
 function clearVisionPhoto(slotIdx) {
@@ -1514,21 +1604,133 @@ function clearVisionPhoto(slotIdx) {
   if (prev?.url) {
     URL.revokeObjectURL(prev.url);
   }
+  if (prev) {
+    prev.base64Data = '';
+  }
   uiState.visionPhotos[slotIdx] = null;
-  uiState.visionFeedback = null;
+  uiState.visionError = '';
   renderActiveTab();
+}
+
+function clearAllVisionPhotos() {
+  for (let i = 0; i < uiState.visionPhotos.length; i += 1) {
+    const prev = uiState.visionPhotos[i];
+    if (prev?.url) {
+      URL.revokeObjectURL(prev.url);
+    }
+    if (prev) {
+      prev.base64Data = '';
+    }
+    uiState.visionPhotos[i] = null;
+  }
+}
+
+async function runGeminiVisionAnalysis() {
+  if (uiState.visionAnalyzing) return;
+  if (uiState.demoMode) {
+    showToast('Desative o Modo Demo para usar a leitura por IA no campeonato oficial.');
+    return;
+  }
+
+  const photos = uiState.visionPhotos.filter(Boolean);
+  const payloadImages = photos.map((p) => ({
+    name: p.name,
+    mimeType: p.mimeType,
+    sizeBytes: p.sizeBytes,
+    width: p.width,
+    height: p.height,
+    base64Data: p.base64Data
+  }));
+
+  try {
+    validateVisionUploadDescriptor(
+      {
+        roundId: uiState.submitRoundId,
+        captureScope: uiState.submitCaptureScope,
+        images: payloadImages
+      },
+      { requireImageData: true }
+    );
+  } catch (err) {
+    uiState.visionError = err.message || 'Revise as fotos selecionadas antes de enviar.';
+    renderActiveTab();
+    return;
+  }
+
+  uiState.visionAnalyzing = true;
+  uiState.visionError = '';
+  renderActiveTab();
+
+  try {
+    const data = getActiveData();
+    const res = await client.prepareVisionUpload({
+      championshipId: data.activeChampionship?.id,
+      roundId: uiState.submitRoundId,
+      captureScope: uiState.submitCaptureScope,
+      images: payloadImages
+    });
+
+    const vision = res?.vision;
+    if (!vision || !Array.isArray(vision.conferenceGrid) || vision.conferenceGrid.length !== 20) {
+      throw new Error('O servidor retornou uma resposta incompleta da leitura por IA. Tente novamente.');
+    }
+
+    uiState.manualSessionMode = vision.captureScope === 'QUALIFYING' ? 'QUALIFYING_ONLY' : 'FULL';
+    uiState.manualRows = vision.conferenceGrid.map((row, idx) => ({
+      driverId: row.driverId,
+      qualifyingPosition: row.qualifyingPosition ?? '',
+      finishPosition: idx + 1,
+      status: row.status || 'FINISHED',
+      fastestLap: Boolean(row.fastestLap),
+      aiExtracted: Boolean(row.aiExtracted),
+      confidence: typeof row.confidence === 'number' ? row.confidence : 1,
+      deduplicated: Boolean(row.deduplicated),
+      needsReview: Boolean(row.needsReview),
+      notes: row.notes || '',
+      warningMessages: Array.isArray(row.warningMessages) ? [...row.warningMessages] : []
+    }));
+
+    uiState.visionSummary = {
+      model: vision.model || 'gemini-2.5-flash',
+      extractedCount: vision.extractedCount || 0,
+      generalNotes: vision.generalNotes || '',
+      warnings: Array.isArray(vision.warnings) ? vision.warnings : []
+    };
+
+    uiState.manualEditorOpen = true;
+    renderActiveTab();
+
+    const confCard = document.getElementById('conferenceSectionCard');
+    if (confCard) {
+      confCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    showToast(
+      vision.warnings?.length
+        ? 'IA preencheu a grade! Revise os itens destacados antes de salvar.'
+        : 'Leitura concluída! Confira a grade e salve o resultado oficial.'
+    );
+  } catch (err) {
+    uiState.visionError =
+      err?.message || 'Não foi possível analisar as imagens agora. Tente novamente ou preencha a grade manualmente.';
+    renderActiveTab();
+  } finally {
+    uiState.visionAnalyzing = false;
+    renderActiveTab();
+  }
 }
 
 async function executeBackendMutation(type, data, successMsg) {
   if (uiState.demoMode) {
     showToast('Desative o Modo Demo para gravar alterações no campeonato oficial.');
-    return;
+    return false;
   }
   try {
     await client.sendCommand(type, data);
     if (successMsg) showToast(successMsg);
+    return true;
   } catch (err) {
     showToast(err.message || 'Erro ao salvar alteração.');
+    return false;
   }
 }
 
@@ -1545,6 +1747,8 @@ function wireEvents() {
     uiState.demoMode = !uiState.demoMode;
     uiState.selectedParticipantId = null;
     uiState.roundDetailModalId = null;
+    uiState.visionSummary = null;
+    uiState.visionError = '';
     syncManualRowsWithRound(true);
     renderActiveTab();
     showToast(
@@ -1557,6 +1761,8 @@ function wireEvents() {
   document.getElementById('exitDemoBtn').addEventListener('click', () => {
     uiState.demoMode = false;
     uiState.selectedParticipantId = null;
+    uiState.visionSummary = null;
+    uiState.visionError = '';
     syncManualRowsWithRound(true);
     renderActiveTab();
   });
@@ -1589,44 +1795,8 @@ function wireEvents() {
       return;
     }
 
-    if (event.target.id === 'validateVisionContractBtn') {
-      const photos = uiState.visionPhotos.filter(Boolean);
-      const descriptors = photos.map((p) => ({
-        name: p.name,
-        mimeType: p.mimeType,
-        sizeBytes: p.sizeBytes,
-        width: p.width,
-        height: p.height
-      }));
-
-      try {
-        validateVisionUploadDescriptor({
-          roundId: uiState.submitRoundId,
-          captureScope: uiState.submitCaptureScope,
-          images: descriptors
-        });
-
-        if (!uiState.demoMode && client.current.state) {
-          const res = await client.prepareVisionUpload({
-            championshipId: getActiveData().activeChampionship?.id,
-            roundId: uiState.submitRoundId,
-            captureScope: uiState.submitCaptureScope,
-            images: descriptors
-          });
-          uiState.visionFeedback = {
-            title: `Contrato validado (${photos.length} imagem(ns))`,
-            message: res?.extra?.message || 'Imagens validadas em memória e descartadas sem persistência.'
-          };
-        } else {
-          uiState.visionFeedback = {
-            title: `Pré-validação concluída (${photos.length} imagem(ns))`,
-            message: 'Formato, dimensões e contrato de deduplicação prontos. A chamada à API Gemini Vision será conectada na próxima etapa.'
-          };
-        }
-        renderActiveTab();
-      } catch (err) {
-        showToast(err.message || 'Falha ao validar imagens selecionadas.');
-      }
+    if (event.target.id === 'analyzeVisionBtn' || event.target.closest('#analyzeVisionBtn')) {
+      await runGeminiVisionAnalysis();
       return;
     }
 
@@ -1647,6 +1817,8 @@ function wireEvents() {
       case 'enable-demo':
         uiState.demoMode = true;
         uiState.selectedParticipantId = null;
+        uiState.visionSummary = null;
+        uiState.visionError = '';
         syncManualRowsWithRound(true);
         renderActiveTab();
         break;
@@ -1654,6 +1826,8 @@ function wireEvents() {
       case 'disable-demo':
         uiState.demoMode = false;
         uiState.selectedParticipantId = null;
+        uiState.visionSummary = null;
+        uiState.visionError = '';
         syncManualRowsWithRound(true);
         renderActiveTab();
         break;
@@ -1678,6 +1852,8 @@ function wireEvents() {
       case 'edit-round-result':
         uiState.roundDetailModalId = null;
         uiState.submitRoundId = actionEl.dataset.roundId;
+        uiState.visionSummary = null;
+        uiState.visionError = '';
         uiState.manualEditorOpen = true;
         syncManualRowsWithRound(true);
         switchTab('submit');
@@ -1741,6 +1917,40 @@ function wireEvents() {
         renderSubmitView();
         break;
 
+      case 'move-manual-row': {
+        const idx = Number(actionEl.dataset.rowIdx);
+        const dir = Number(actionEl.dataset.dir);
+        const targetIdx = idx + dir;
+        if (idx >= 0 && targetIdx >= 0 && targetIdx < uiState.manualRows.length) {
+          const temp = uiState.manualRows[idx];
+          uiState.manualRows[idx] = uiState.manualRows[targetIdx];
+          uiState.manualRows[targetIdx] = temp;
+          uiState.manualRows[idx].finishPosition = idx + 1;
+          uiState.manualRows[targetIdx].finishPosition = targetIdx + 1;
+          renderSubmitView();
+        }
+        break;
+      }
+
+      case 'dismiss-row-warning': {
+        const idx = Number(actionEl.dataset.rowIdx);
+        if (uiState.manualRows[idx]) {
+          uiState.manualRows[idx].needsReview = false;
+          uiState.manualRows[idx].warningMessages = [];
+          renderSubmitView();
+        }
+        break;
+      }
+
+      case 'dismiss-all-row-warnings': {
+        uiState.manualRows.forEach((r) => {
+          r.needsReview = false;
+          r.warningMessages = [];
+        });
+        renderSubmitView();
+        break;
+      }
+
       case 'remove-participant': {
         const data = getActiveData();
         await executeBackendMutation(
@@ -1778,7 +1988,8 @@ function wireEvents() {
 
     if (target.id === 'submitRoundSelect') {
       uiState.submitRoundId = target.value;
-      uiState.visionFeedback = null;
+      uiState.visionError = '';
+      uiState.visionSummary = null;
       syncManualRowsWithRound(true);
       renderSubmitView();
       return;
@@ -1786,7 +1997,7 @@ function wireEvents() {
 
     if (target.id === 'submitScopeSelect') {
       uiState.submitCaptureScope = target.value;
-      uiState.visionFeedback = null;
+      uiState.visionError = '';
       return;
     }
 
@@ -1821,17 +2032,20 @@ function wireEvents() {
 
       if (field === 'driverId') {
         const newDriverId = target.value;
-        // Troca automática caso outro slot já esteja com esse piloto para facilitar ordenação rápida
+        // Troca automática caso outro slot já esteja com esse piloto para evitar duplicação
         const otherRow = uiState.manualRows.find((r, i) => i !== idx && r.driverId === newDriverId);
         if (otherRow) {
           otherRow.driverId = row.driverId;
         }
         row.driverId = newDriverId;
+        row.needsReview = false;
+        row.warningMessages = [];
       } else if (field === 'qualifyingPosition') {
         row.qualifyingPosition = target.value ? Number(target.value) : '';
       } else if (field === 'status') {
         row.status = target.value;
         if (row.status === 'DSQ') row.fastestLap = false;
+        row.needsReview = false;
       } else if (field === 'fastestLap') {
         const checked = target.checked;
         uiState.manualRows.forEach((r, i) => {
@@ -1934,13 +2148,13 @@ function wireEvents() {
         qualifyingPosition:
           uiState.manualSessionMode === 'QUALIFYING_ONLY'
             ? idx + 1
-            : (r.qualifyingPosition === '' ? null : Number(r.qualifyingPosition)),
+            : (r.qualifyingPosition === '' || r.qualifyingPosition === null ? null : Number(r.qualifyingPosition)),
         finishPosition: idx + 1,
         status: uiState.manualSessionMode === 'QUALIFYING_ONLY' ? 'FINISHED' : r.status,
         fastestLap: uiState.manualSessionMode === 'QUALIFYING_ONLY' ? false : Boolean(r.fastestLap)
       }));
 
-      await executeBackendMutation(
+      const saved = await executeBackendMutation(
         'save-round-result',
         {
           championshipId: data.activeChampionship?.id,
@@ -1949,9 +2163,16 @@ function wireEvents() {
           positions: positionsPayload
         },
         uiState.manualSessionMode === 'QUALIFYING_ONLY'
-          ? 'Grid de largada salvo com sucesso!'
-          : 'Resultado oficial salvo! Classificação e estatísticas recalculadas.'
+          ? 'Grid de largada confirmado e sincronizado!'
+          : 'Resultado oficial confirmado! Classificação e estatísticas recalculadas em tempo real.'
       );
+
+      if (saved) {
+        clearAllVisionPhotos();
+        uiState.visionSummary = null;
+        uiState.visionError = '';
+        renderSubmitView();
+      }
     }
   });
 }

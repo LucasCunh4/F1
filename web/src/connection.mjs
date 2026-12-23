@@ -57,7 +57,7 @@ export function createRealtimeClient() {
     pendingCommands.clear();
   }
 
-  async function fetchJson(path, { method = 'GET', body = null } = {}) {
+  async function fetchJson(path, { method = 'GET', body = null, timeoutMs = 12000 } = {}) {
     const base = getServerBaseUrl();
     if (!base) {
       const err = new Error('Servidor do campeonato ainda não configurado neste dispositivo.');
@@ -65,7 +65,7 @@ export function createRealtimeClient() {
       throw err;
     }
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 12000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetch(`${base}${path}`, {
         method,
@@ -74,7 +74,12 @@ export function createRealtimeClient() {
         headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined
       });
-      const data = await response.json();
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error('Resposta inesperada do servidor. Tente novamente em instantes.');
+      }
       if (!response.ok) {
         if (data?.state) {
           applyIncomingState(data.state);
@@ -84,6 +89,14 @@ export function createRealtimeClient() {
         throw err;
       }
       return data;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        const timeoutErr = new Error('Tempo limite excedido aguardando o servidor. Verifique sua conexão e tente novamente.');
+        timeoutErr.code = 'TIMEOUT';
+        throw timeoutErr;
+      }
+      if (err?.code) throw err;
+      throw new Error(err?.message || 'Falha de rede ao comunicar com o servidor Cloudflare Workers.');
     } finally {
       clearTimeout(timeout);
     }
@@ -272,6 +285,7 @@ export function createRealtimeClient() {
     const actorName = getClientActorLabel() || null;
     return fetchJson('/v1/vision/prepare', {
       method: 'POST',
+      timeoutMs: 45000,
       body: {
         id,
         actorName,

@@ -6,6 +6,10 @@ import {
   isPlainObject,
   formatError
 } from './protocol.mjs';
+import {
+  DEFAULT_GEMINI_MODEL,
+  processResultImagesWithGemini
+} from './gemini-vision.mjs';
 
 export { ChampionshipHub } from './hub.mjs';
 
@@ -50,6 +54,15 @@ async function readJsonBody(request) {
     if (err instanceof AppError) throw err;
     throw new AppError('BAD_PAYLOAD');
   }
+}
+
+function stripBase64Prefix(raw) {
+  const str = String(raw || '').trim();
+  const commaIdx = str.indexOf(',');
+  if (str.startsWith('data:') && commaIdx >= 0) {
+    return str.slice(commaIdx + 1).trim();
+  }
+  return str;
 }
 
 function applyCors(response, origin) {
@@ -105,7 +118,9 @@ export default {
             status: 'ok',
             realtime: 'websocket',
             storage: 'durable-object-sqlite',
-            geminiVisionPhase: 'prepared-contract'
+            geminiVisionPhase: 'active',
+            geminiConfigured: Boolean(String(env.GEMINI_API_KEY || '').trim()),
+            geminiModel: String(env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL
           }),
           origin
         );
@@ -136,30 +151,68 @@ export default {
       }
 
       if (url.pathname === '/v1/vision/prepare' && request.method === 'POST') {
-        const body = await readJsonBody(request);
-        // Caso o cliente envie buffers base64 temporários no futuro, nunca repassamos para persistência.
-        const descriptorsOnly = Array.isArray(body.images)
-          ? body.images.map((img) => ({
-              name: String(img?.name || 'captura.jpg').slice(0, 80),
-              mimeType: String(img?.mimeType || 'image/jpeg'),
-              sizeBytes: Number(img?.sizeBytes || 0),
-              width: Number(img?.width || 0),
-              height: Number(img?.height || 0)
-            }))
-          : [];
+        if (!String(env.GEMINI_API_KEY || '').trim()) {
+          throw new AppError(
+            'GEMINI_KEY_MISSING',
+            'A variável secreta GEMINI_API_KEY não está configurada no Cloudflare Workers. Configure o secret para habilitar a leitura por IA.',
+            503
+          );
+        }
 
-        const result = await hub.handleHttpAction({
-          id: body.id || crypto.randomUUID(),
-          type: 'prepare-vision-upload',
-          actorName: typeof body.actorName === 'string' ? body.actorName.slice(0, 40) : null,
-          data: {
-            championshipId: body.championshipId,
-            roundId: body.roundId,
-            captureScope: body.captureScope,
-            images: descriptorsOnly
-          }
+        const body = await readJsonBody(request);
+        const lockId = String(body.id || crypto.randomUUID()).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64) || crypto.randomUUID();
+        const transientImages = Array.isArray(body.images)
+          ? body.images.map((img, idx) => {
+              const base64Data = stripBase64Prefix(img?.base64Data || img?.data || '');
+              const approxBytes = Number(img?.sizeBytes) || Math.ceil((base64Data.length * 3) / 4);
+              return {
+                name: String(img?.name || `captura-${idx + 1}.jpg`).slice(0, 80),
+                mimeType: String(img?.mimeType || 'image/jpeg'),
+                sizeBytes: approxBytes,
+                width: Number(img?.width || 0),
+                height: Number(img?.height || 0),
+                base64Data
+              };
+            })
+          : [];
+        body.images = null;
+
+        // Consulta apenas metadados/lock no Durable Object (nenhum byte de imagem entra no SQLite ou RPC)
+        const context = await hub.acquireVisionContext({
+          lockId,
+          championshipId: body.championshipId || null,
+          roundId: body.roundId
         });
-        return applyCors(Response.json({ v: PROTOCOL_VERSION, ...result }), origin);
+
+        try {
+          const visionResult = await processResultImagesWithGemini({
+            env,
+            captureScope: body.captureScope,
+            roundInfo: context.round,
+            participants: context.participants,
+            priorQualifying: context.priorQualifying,
+            images: transientImages
+          });
+
+          return applyCors(
+            Response.json({
+              v: PROTOCOL_VERSION,
+              roundId: context.round.id,
+              championshipId: context.championshipId,
+              vision: visionResult
+            }),
+            origin
+          );
+        } finally {
+          for (const img of transientImages) {
+            img.base64Data = '';
+          }
+          transientImages.length = 0;
+          await hub.releaseVisionLock({
+            lockId,
+            roundId: context.round.id
+          }).catch(() => {});
+        }
       }
 
       if (env.ASSETS) {

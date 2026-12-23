@@ -202,3 +202,83 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   assert.equal(visionPrep.extra.persistedInDatabase, false);
   assert.ok(broadcasts.length >= 5);
 });
+
+test('Gemini Vision: erro amigável sem chave, extração estruturada, deduplicação e descarte imediato em memória', async () => {
+  const { processResultImagesWithGemini } = await import('../src/gemini-vision.mjs');
+
+  await assert.rejects(
+    () => processResultImagesWithGemini({ env: {}, captureScope: 'RACE', images: [] }),
+    (err) => err.code === 'GEMINI_KEY_MISSING'
+  );
+
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url, init) => {
+      assert.ok(String(url).includes('gemini-2.5-flash:generateContent'));
+      assert.equal(init.headers['x-goog-api-key'], 'test-secret-key');
+      const fakeResponse = {
+        candidates: [{
+          content: {
+            parts: [{
+              text: JSON.stringify({
+                detected_session_type: 'RACE',
+                general_notes: 'Reflexo leve no canto inferior',
+                images: [
+                  {
+                    image_index: 1,
+                    is_readable: true,
+                    entries: [
+                      { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, confidence: 0.96 },
+                      { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.95 }
+                    ]
+                  },
+                  {
+                    image_index: 2,
+                    is_readable: true,
+                    entries: [
+                      { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.93 },
+                      { position: 4, driver_id: null, raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, confidence: 0.4, notes: 'Nome borrado' }
+                    ]
+                  }
+                ]
+              })
+            }]
+          }
+        }]
+      };
+      return new Response(JSON.stringify(fakeResponse), { status: 200 });
+    };
+
+    const images = [
+      { name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'A'.repeat(160) },
+      { name: 'img2.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'B'.repeat(160) }
+    ];
+
+    const out = await processResultImagesWithGemini({
+      env: { GEMINI_API_KEY: 'test-secret-key' },
+      captureScope: 'RACE',
+      roundInfo: { id: 'rnd-1', roundNumber: 1, grandPrix: 'GP de São Paulo' },
+      participants: [{ name: 'Lucas', driverId: 'gabriel-bortoleto' }],
+      images
+    });
+
+    // Buffers descartados imediatamente da memória
+    assert.equal(images[0].base64Data, '');
+    assert.equal(images[1].base64Data, '');
+    assert.equal(out.imagesDiscardedImmediately, true);
+    assert.equal(out.persistedInDatabase, false);
+
+    // Hamilton deduplicado na 2ª posição, alertas gerados para P3 faltante e P4 ilegível, e grade de 20 carros montada
+    assert.equal(out.extractedCount, 2);
+    assert.equal(out.conferenceGrid.length, 20);
+    assert.equal(out.conferenceGrid[0].driverId, 'gabriel-bortoleto');
+    assert.equal(out.conferenceGrid[0].fastestLap, true);
+    assert.equal(out.conferenceGrid[1].driverId, 'lewis-hamilton');
+    assert.equal(out.conferenceGrid[1].deduplicated, true);
+    assert.equal(out.conferenceGrid[3].needsReview, true);
+    assert.ok(out.warnings.some((w) => w.type === 'UNREADABLE_DRIVER'));
+    assert.ok(out.warnings.some((w) => w.type === 'MISSING_POSITIONS'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

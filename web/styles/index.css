@@ -1267,7 +1267,86 @@ button:disabled {
   margin-top: 4px;
 }
 
-/* Editor / Conferência Manual de Grid (20 Pilotos) */
+/* Editor / Conferência de Grid (20 Pilotos + Destaques da IA) */
+.vision-loading-panel {
+  margin-top: 12px;
+  padding: 13px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid rgba(225, 6, 0, 0.42);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.vision-spinner {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--f1-red);
+  animation: f1Spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes f1Spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vision-error-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #FECACA;
+  font-size: 0.84rem;
+}
+
+.vision-summary-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid rgba(25, 195, 125, 0.35);
+}
+
+.vision-summary-box.has-warnings {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.vision-warnings-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vision-warning-item {
+  padding: 7px 10px;
+  border-radius: 4px;
+  font-size: 0.79rem;
+  background: rgba(245, 158, 11, 0.12);
+  border-left: 3px solid var(--amber);
+  color: #FDE68A;
+}
+
+.vision-warning-item.sev-error {
+  background: var(--danger-soft);
+  border-left-color: var(--danger);
+  color: #FECACA;
+}
+
+.vision-warning-item.sev-info {
+  background: rgba(0, 210, 190, 0.1);
+  border-left-color: var(--teal-fl);
+  color: #CCFBF1;
+}
+
 .manual-grid-list {
   display: flex;
   flex-direction: column;
@@ -1281,9 +1360,36 @@ button:disabled {
   border-radius: var(--radius-sm);
   padding: 9px 10px;
   display: grid;
-  grid-template-columns: 36px minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   gap: 8px;
   align-items: center;
+}
+
+.manual-grid-row.needs-review {
+  background: rgba(245, 158, 11, 0.08);
+  border-color: rgba(245, 158, 11, 0.48);
+}
+
+.row-move-btns {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.row-move-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface-3);
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 800;
+}
+
+.row-move-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: var(--surface-hover);
 }
 
 .manual-row-controls {
@@ -1292,6 +1398,33 @@ button:disabled {
   grid-template-columns: 1fr 1fr auto auto;
   gap: 8px;
   align-items: center;
+}
+
+.manual-row-note {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #FDE68A;
+  font-size: 0.75rem;
+}
+
+.ai-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 700;
+  background: rgba(25, 195, 125, 0.13);
+  color: var(--emerald);
 }
 
 /* Estado Vazio */
@@ -1511,7 +1644,7 @@ button:disabled {
   }
 
   .manual-grid-row {
-    grid-template-columns: 42px minmax(180px, 1.4fr) 115px 125px 74px 66px;
+    grid-template-columns: 42px minmax(175px, 1.4fr) auto 100px 115px 68px 62px;
   }
 
   .manual-row-controls {

@@ -1,13 +1,16 @@
-// Contratos de dados, normalização de nomes e motor de deduplicação para leitura
-// futura de resultados por imagem com Gemini Vision (até 2 fotos por etapa).
-// IMPORTANTE: As imagens nunca são persistidas em banco ou storage; são descartadas
-// imediatamente após extração do JSON estruturado em memória.
+// Contratos de dados, normalização de nomes, motor de deduplicação e geração de grade
+// de conferência para leitura real de resultados por imagem com Gemini Vision (1 ou 2 fotos).
+// IMPORTANTE: As imagens nunca são persistidas em banco ou storage; são processadas
+// estritamente em memória e descartadas logo após extrair o JSON estruturado.
 
 import { DRIVERS_2025 } from './grid-2025.mjs';
 import { GRID_SIZE, RACE_STATUSES } from './scoring.mjs';
 
 export const MAX_VISION_IMAGES = 2;
-export const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB por foto
+export const MAX_RAW_IMAGE_BYTES = 25 * 1024 * 1024; // Aceita foto original da câmera até 25 MB antes da compressão via canvas
+export const MAX_IMAGE_BYTES = 6 * 1024 * 1024; // Máximo 6 MB por imagem já comprimida enviada ao Worker
+export const LOW_CONFIDENCE_THRESHOLD = 0.75;
+
 export const ACCEPTED_IMAGE_MIMES = Object.freeze([
   'image/jpeg',
   'image/png',
@@ -17,36 +20,54 @@ export const ACCEPTED_IMAGE_MIMES = Object.freeze([
 ]);
 
 export const VISION_CAPTURE_SCOPES = Object.freeze([
-  { id: 'RACE', label: 'Corrida Principal', description: 'Posições finais, DNF/DSQ e volta mais rápida' },
-  { id: 'QUALIFYING', label: 'Classificação (Qualifying)', description: 'Grid de largada (1º ao 20º) e Pole Position' },
-  { id: 'QUALIFYING_AND_RACE', label: 'Fluxo Unificado da Etapa', description: 'Conferência conjunta de largada e corrida' }
+  {
+    id: 'RACE',
+    label: 'Corrida Principal',
+    description: 'Posições finais (1º–20º), status FINISHED/DNF/DSQ/DNS e volta mais rápida'
+  },
+  {
+    id: 'QUALIFYING',
+    label: 'Classificação (Qualifying)',
+    description: 'Grid de largada (1º–20º) e destaque de Pole Position'
+  }
 ]);
 
+const ACCEPTED_SCOPE_IDS = new Set(['RACE', 'QUALIFYING', 'QUALIFYING_AND_RACE']);
+
 export const VISION_PIPELINE_STEPS = Object.freeze([
-  'Seleção da etapa e captura/upload de até 2 fotografias (ex.: metade superior 1º–10º e inferior 11º–20º).',
-  'Envio temporário em memória ao backend Cloudflare Worker sem gravação em disco ou banco.',
-  'Extração estruturada via Gemini Vision (piloto, posição, status FINISHED/DNF/DSQ/DNS e volta mais rápida).',
-  'Descarte imediato dos bytes das imagens em memória logo após a resposta estruturada.',
-  'Combinação e deduplicação automática pelo driver_id (eliminando sobreposição entre as 2 fotos e sinalizando conflitos).',
-  'Tela de conferência humana antes da gravação transacional no SQLite e recálculo em tempo real.'
+  'Redimensionamento e compressão no cliente via <canvas> (máx. 1600px, JPEG 0.82) mantendo nomes e tempos nítidos.',
+  'Envio temporário em memória de 1 ou 2 fotos ao endpoint /v1/vision/prepare no Cloudflare Worker.',
+  'Extração estruturada com Gemini Vision (schema JSON estrito + catálogo oficial dos 20 pilotos de 2025).',
+  'Descarte imediato dos bytes das imagens da memória logo após montar o JSON de resposta (zero persistência).',
+  'Deduplicação automática por driver_id entre as 2 fotos e detecção de conflitos, lacunas e baixa confiança.',
+  'Preenchimento automático da grade editável de conferência com destaque visual nos itens que exigem revisão.'
 ]);
+
+export function normalizeCaptureScope(scope) {
+  const up = String(scope || 'RACE').toUpperCase();
+  if (up === 'QUALIFYING') return 'QUALIFYING';
+  return 'RACE';
+}
 
 export function normalizeTextToken(text) {
   return String(text || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
-    .replace(/[^a-z0-9.\s-]/g, ' ')
+    .replace(/[^a-z0-9.\s_-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 /**
- * Associa o nome lido na tela do jogo F1 25 ao identificador único do piloto de 2025.
+ * Associa o identificador, nome, abreviação ou gamertag reconhecido na tela do F1 25
+ * ao driver_id oficial da temporada 2025.
  */
-export function resolveDriverIdFromText(rawName, drivers = DRIVERS_2025) {
+export function resolveDriverIdFromText(rawName, drivers = DRIVERS_2025, participants = []) {
   const token = normalizeTextToken(rawName);
-  if (!token) return null;
+  if (!token || token === 'unidentified' || token === 'unknown' || token === 'null') {
+    return null;
+  }
 
   for (const driver of drivers) {
     if (normalizeTextToken(driver.id) === token) return driver.id;
@@ -61,10 +82,24 @@ export function resolveDriverIdFromText(rawName, drivers = DRIVERS_2025) {
     }
   }
 
-  // Busca por sobrenome contido na string (ex.: "44 L. HAMILTON" -> lewis-hamilton)
+  // Associação direta com nome de participante humano vinculado no campeonato
+  if (Array.isArray(participants)) {
+    for (const p of participants) {
+      const pName = normalizeTextToken(p?.name);
+      const pDriverId = p?.driverId || p?.driver_id;
+      if (pName && pName.length >= 3 && pDriverId && (token === pName || token.split(' ').includes(pName))) {
+        if (drivers.some((d) => d.id === pDriverId)) {
+          return pDriverId;
+        }
+      }
+    }
+  }
+
+  // Busca por sobrenome contido na string (ex.: "44 L. HAMILTON" ou "PIASTRI +1.234")
+  const words = token.split(' ');
   for (const driver of drivers) {
     const surname = normalizeTextToken(driver.name.split(' ').slice(-1)[0]);
-    if (surname.length >= 4 && token.split(' ').includes(surname)) {
+    if (surname.length >= 4 && (words.includes(surname) || token.includes(surname))) {
       return driver.id;
     }
   }
@@ -73,127 +108,361 @@ export function resolveDriverIdFromText(rawName, drivers = DRIVERS_2025) {
 }
 
 /**
- * Combina os resultados extraídos de 1 ou 2 imagens da mesma sessão,
- * eliminando duplicações por sobreposição de captura (ex.: 5. Hamilton presente no fim da Foto 1 e início da Foto 2)
- * e sinalizando conflitos ou nomes ilegíveis para revisão manual na tela de conferência.
+ * Combina os resultados extraídos de 1 ou 2 imagens da mesma sessão:
+ * - Ordena por posição.
+ * - Elimina duplicações por driver_id quando o mesmo piloto aparece na transição entre Foto 1 e Foto 2 na mesma posição.
+ * - Gera warnings explícitos para: mesmo piloto em posições diferentes, dois pilotos na mesma posição,
+ *   posições faltantes no meio do grid, nome ilegível/não identificado, baixa confiança e múltiplas voltas mais rápidas.
+ * - Monta uma proposta completa de 20 posições (conferenceGrid) pronta para revisão humana.
  */
-export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025) {
+export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, options = {}) {
   if (!Array.isArray(imagePayloads) || imagePayloads.length === 0 || imagePayloads.length > MAX_VISION_IMAGES) {
     throw new Error(`Envie entre 1 e ${MAX_VISION_IMAGES} extrações de imagem para combinação.`);
   }
 
+  const participants = Array.isArray(options.participants) ? options.participants : [];
+  const priorQualifyingByDriver = options.priorQualifyingByDriver instanceof Map
+    ? options.priorQualifyingByDriver
+    : new Map();
+  const driversById = new Map(drivers.map((d) => [d.id, d]));
+
   const byDriverId = new Map();
   const byPosition = new Map();
-  const issues = [];
+  const unidentifiedByPosition = new Map();
+  const warnings = [];
 
   imagePayloads.forEach((payload, imageIndex) => {
-    const sourceImage = imageIndex + 1;
-    const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+    const sourceImage = Number(payload?.image_index ?? payload?.imageIndex ?? (imageIndex + 1));
+    if (payload?.is_readable === false) {
+      warnings.push({
+        type: 'UNREADABLE_IMAGE',
+        severity: 'error',
+        sourceImage,
+        message: payload?.image_notes
+          ? `Imagem ${sourceImage} difícil de ler: ${payload.image_notes}`
+          : `A Imagem ${sourceImage} não pôde ser lida com clareza. Verifique foco, enquadramento ou reflexo.`
+      });
+    }
 
-    rows.forEach((rawRow, rowIndex) => {
-      const driverId = rawRow.driverId || resolveDriverIdFromText(rawRow.driverName || rawRow.rawText, drivers);
+    const rawEntries = Array.isArray(payload?.entries)
+      ? payload.entries
+      : (Array.isArray(payload?.rows) ? payload.rows : []);
+
+    rawEntries.forEach((rawRow, rowIndex) => {
       const position = Number(rawRow.position);
+      const rawText = String(
+        rawRow.raw_driver_text ?? rawRow.driverName ?? rawRow.rawText ?? rawRow.driver_id ?? ''
+      ).trim();
+
+      const candidateId =
+        resolveDriverIdFromText(rawRow.driver_id ?? rawRow.driverId, drivers, participants) ||
+        resolveDriverIdFromText(rawText, drivers, participants);
+
       const rawStatus = String(rawRow.status || 'FINISHED').toUpperCase();
       const status = RACE_STATUSES.includes(rawStatus) ? rawStatus : 'FINISHED';
-      const fastestLap = Boolean(rawRow.fastestLap);
+      const fastestLap = status === 'DSQ' ? false : Boolean(rawRow.fastest_lap ?? rawRow.fastestLap);
+      const confidence = typeof rawRow.confidence === 'number'
+        ? Math.max(0, Math.min(1, Number(rawRow.confidence)))
+        : 1;
+      const notes = rawRow.notes ? String(rawRow.notes).trim() : '';
+      const rawQualPos = rawRow.qualifying_position ?? rawRow.qualifyingPosition ?? null;
+      const qualifyingPosition =
+        Number.isInteger(Number(rawQualPos)) && Number(rawQualPos) >= 1 && Number(rawQualPos) <= GRID_SIZE
+          ? Number(rawQualPos)
+          : null;
 
       if (!Number.isInteger(position) || position < 1 || position > GRID_SIZE) {
-        issues.push({
+        warnings.push({
           type: 'INVALID_POSITION',
+          severity: 'warning',
           sourceImage,
           rowIndex,
-          rawRow,
-          message: `Posição inválida ou ilegível na imagem ${sourceImage}.`
+          rawText,
+          message: `Posição inválida ou ilegível na Imagem ${sourceImage}${rawText ? ` ("${rawText}")` : ''}.`
         });
         return;
       }
 
-      if (!driverId) {
-        issues.push({
+      if (!candidateId) {
+        const hint = rawRow.team_hint ? ` (${rawRow.team_hint})` : '';
+        warnings.push({
           type: 'UNREADABLE_DRIVER',
+          severity: 'error',
           sourceImage,
           position,
-          rawText: rawRow.driverName || rawRow.rawText || '',
-          message: `Piloto não identificado na ${position}ª posição (Imagem ${sourceImage}).`
+          rawText,
+          message: `Posição ${position}º (Imagem ${sourceImage}): piloto não identificado com segurança${rawText ? ` — lido "${rawText}"${hint}` : ''}.${notes ? ` ${notes}` : ''}`
         });
+        if (!byPosition.has(position) && !unidentifiedByPosition.has(position)) {
+          unidentifiedByPosition.set(position, {
+            position,
+            rawText,
+            teamHint: rawRow.team_hint || null,
+            qualifyingPosition,
+            status,
+            fastestLap,
+            confidence,
+            notes,
+            sourceImage
+          });
+        }
         return;
       }
 
-      const existingDriver = byDriverId.get(driverId);
+      const driverLabel = driversById.get(candidateId)?.name || candidateId;
+      const existingDriver = byDriverId.get(candidateId);
+
       if (existingDriver) {
-        // Caso clássico de sobreposição entre Foto 1 e Foto 2 (ex.: 5. Hamilton nas duas fotos): deduplica silenciosamente!
-        if (existingDriver.position === position && existingDriver.status === status) {
+        // Sobreposição esperada na transição entre Foto 1 e Foto 2 na mesma posição: deduplica!
+        if (existingDriver.position === position) {
+          if (existingDriver.status !== status) {
+            warnings.push({
+              type: 'STATUS_CONFLICT',
+              severity: 'warning',
+              position,
+              driverId: candidateId,
+              sourceImages: Array.from(new Set([...existingDriver.deduplicatedFromImages, sourceImage])),
+              message: `${driverLabel} (${position}º) apareceu com status divergentes entre as fotos (${existingDriver.status} vs ${status}).`
+            });
+            if (confidence > existingDriver.confidence) {
+              existingDriver.status = status;
+            }
+          }
           existingDriver.fastestLap = existingDriver.fastestLap || fastestLap;
+          existingDriver.confidence = Math.max(existingDriver.confidence, confidence);
+          if (!existingDriver.qualifyingPosition && qualifyingPosition) {
+            existingDriver.qualifyingPosition = qualifyingPosition;
+          }
+          if (notes && !existingDriver.notes.includes(notes)) {
+            existingDriver.notes = existingDriver.notes ? `${existingDriver.notes} · ${notes}` : notes;
+          }
           existingDriver.deduplicatedFromImages = Array.from(
             new Set([...existingDriver.deduplicatedFromImages, sourceImage])
           );
           return;
         }
-        // Conflito real: o mesmo piloto apareceu em posições ou status diferentes entre as duas fotos
-        issues.push({
+
+        // Conflito real: mesmo piloto reconhecido em posições diferentes
+        warnings.push({
           type: 'DRIVER_CONFLICT',
-          driverId,
+          severity: 'error',
+          driverId: candidateId,
           positions: [existingDriver.position, position],
-          sourceImages: [...existingDriver.deduplicatedFromImages, sourceImage],
-          message: `Conflito para ${driverId}: apareceu em ${existingDriver.position}º e ${position}º.`
+          sourceImages: Array.from(new Set([...existingDriver.deduplicatedFromImages, sourceImage])),
+          message: `Conflito de piloto: ${driverLabel} apareceu em ${existingDriver.position}º e em ${position}º.`
         });
         return;
       }
 
       const occupantDriverId = byPosition.get(position);
-      if (occupantDriverId && occupantDriverId !== driverId) {
-        issues.push({
+      if (occupantDriverId && occupantDriverId !== candidateId) {
+        const occupantLabel = driversById.get(occupantDriverId)?.name || occupantDriverId;
+        warnings.push({
           type: 'POSITION_CONFLICT',
+          severity: 'error',
           position,
-          drivers: [occupantDriverId, driverId],
+          drivers: [occupantDriverId, candidateId],
           sourceImage,
-          message: `Conflito na ${position}ª posição entre ${occupantDriverId} e ${driverId}.`
+          message: `Conflito na ${position}ª posição: ${occupantLabel} e ${driverLabel} foram lidos no mesmo lugar.`
         });
         return;
       }
 
+      // Se havia registro não identificado provisório nesta posição, a leitura identificada assume o lugar
+      unidentifiedByPosition.delete(position);
+
+      if (confidence < LOW_CONFIDENCE_THRESHOLD) {
+        warnings.push({
+          type: 'LOW_CONFIDENCE',
+          severity: 'warning',
+          position,
+          driverId: candidateId,
+          sourceImage,
+          confidence,
+          message: `Confiança reduzida (${Math.round(confidence * 100)}%) em ${position}º — ${driverLabel}${notes ? `: ${notes}` : '. Confira na grade.'}`
+        });
+      }
+
       const normalizedEntry = {
-        driverId,
+        driverId: candidateId,
+        rawText,
         position,
+        qualifyingPosition,
         status,
         fastestLap,
-        confidence: typeof rawRow.confidence === 'number' ? rawRow.confidence : 1,
+        confidence,
+        notes,
         deduplicatedFromImages: [sourceImage]
       };
 
-      byDriverId.set(driverId, normalizedEntry);
-      byPosition.set(position, driverId);
+      byDriverId.set(candidateId, normalizedEntry);
+      byPosition.set(position, candidateId);
     });
   });
 
   const mergedRows = Array.from(byDriverId.values()).sort((a, b) => a.position - b.position);
+
+  // Detecta múltiplas voltas mais rápidas
   const fastestLapDrivers = mergedRows.filter((r) => r.fastestLap).map((r) => r.driverId);
   if (fastestLapDrivers.length > 1) {
-    issues.push({
+    const names = fastestLapDrivers.map((id) => driversById.get(id)?.name || id).join(', ');
+    warnings.push({
       type: 'MULTIPLE_FASTEST_LAPS',
+      severity: 'warning',
       drivers: fastestLapDrivers,
-      message: 'Mais de um piloto foi marcado com volta mais rápida; revise na conferência.'
+      message: `Mais de um piloto foi marcado com volta mais rápida (${names}). Mantenha apenas um.`
     });
   }
 
+  // Detecta posições faltantes no meio do grid (entre a menor e a maior posição reconhecida)
+  const occupiedPositions = new Set([
+    ...mergedRows.map((r) => r.position),
+    ...unidentifiedByPosition.keys()
+  ]);
+  const sortedPositions = Array.from(occupiedPositions).sort((a, b) => a - b);
+  const missingMiddlePositions = [];
+
+  if (sortedPositions.length >= 2) {
+    const minPos = sortedPositions[0];
+    const maxPos = sortedPositions[sortedPositions.length - 1];
+    for (let pos = 1; pos <= maxPos; pos += 1) {
+      if (!occupiedPositions.has(pos)) {
+        missingMiddlePositions.push(pos);
+      }
+    }
+    if (missingMiddlePositions.length > 0 && (minPos > 1 || missingMiddlePositions.some((p) => p < maxPos))) {
+      warnings.push({
+        type: 'MISSING_POSITIONS',
+        severity: 'warning',
+        positions: missingMiddlePositions,
+        message: `Posições faltantes na sequência extraída: ${missingMiddlePositions.map((p) => `${p}º`).join(', ')}. Confira se alguma linha ficou fora do enquadramento.`
+      });
+    }
+  }
+
+  if (mergedRows.length > 0 && mergedRows.length < GRID_SIZE && missingMiddlePositions.length === 0) {
+    warnings.push({
+      type: 'INCOMPLETE_GRID',
+      severity: 'info',
+      extractedCount: mergedRows.length,
+      message: `Foram identificados ${mergedRows.length} de ${GRID_SIZE} pilotos nas fotos enviadas. As vagas restantes foram preenchidas na grade para revisão.`
+    });
+  }
+
+  // Monta grade completa de 20 posições pronta para a conferência editável no frontend
+  const usedDriverIds = new Set(mergedRows.map((r) => r.driverId));
+  const remainingDrivers = drivers.map((d) => d.id).filter((id) => !usedDriverIds.has(id));
+  let remainingCursor = 0;
+
+  const warningsByPosition = new Map();
+  const warningsByDriver = new Map();
+  for (const w of warnings) {
+    if (Number.isInteger(w.position)) {
+      if (!warningsByPosition.has(w.position)) warningsByPosition.set(w.position, []);
+      warningsByPosition.get(w.position).push(w.message);
+    }
+    if (w.driverId) {
+      if (!warningsByDriver.has(w.driverId)) warningsByDriver.set(w.driverId, []);
+      warningsByDriver.get(w.driverId).push(w.message);
+    }
+    if (Array.isArray(w.positions)) {
+      for (const p of w.positions) {
+        if (!warningsByPosition.has(p)) warningsByPosition.set(p, []);
+        warningsByPosition.get(p).push(w.message);
+      }
+    }
+  }
+
+  const rowsByPos = new Map(mergedRows.map((r) => [r.position, r]));
+  const conferenceGrid = [];
+
+  for (let pos = 1; pos <= GRID_SIZE; pos += 1) {
+    const matched = rowsByPos.get(pos);
+    const unid = unidentifiedByPosition.get(pos);
+
+    if (matched) {
+      const rowWarnings = [
+        ...(warningsByPosition.get(pos) || []),
+        ...(warningsByDriver.get(matched.driverId) || [])
+      ];
+      const uniqueRowWarnings = Array.from(new Set(rowWarnings));
+      conferenceGrid.push({
+        position: pos,
+        driverId: matched.driverId,
+        qualifyingPosition: matched.qualifyingPosition ?? priorQualifyingByDriver.get(matched.driverId) ?? null,
+        status: matched.status,
+        fastestLap: matched.fastestLap,
+        aiExtracted: true,
+        confidence: matched.confidence,
+        rawText: matched.rawText,
+        notes: matched.notes || '',
+        deduplicated: matched.deduplicatedFromImages.length > 1,
+        needsReview: uniqueRowWarnings.length > 0 || matched.confidence < LOW_CONFIDENCE_THRESHOLD,
+        warningMessages: uniqueRowWarnings
+      });
+    } else {
+      const fallbackDriverId = remainingDrivers[remainingCursor] || drivers[pos - 1]?.id;
+      remainingCursor += 1;
+      const posWarnings = warningsByPosition.get(pos) || [];
+      const defaultMsg = unid
+        ? `Não identificado na foto${unid.rawText ? ` (lido: "${unid.rawText}")` : ''} — selecione o piloto correto.`
+        : 'Posição não constava nas imagens — revise o piloto.';
+      const uniqueRowWarnings = Array.from(new Set(posWarnings.length ? posWarnings : [defaultMsg]));
+
+      conferenceGrid.push({
+        position: pos,
+        driverId: fallbackDriverId,
+        qualifyingPosition: unid?.qualifyingPosition ?? priorQualifyingByDriver.get(fallbackDriverId) ?? null,
+        status: unid?.status || 'FINISHED',
+        fastestLap: Boolean(unid?.fastestLap),
+        aiExtracted: false,
+        confidence: unid?.confidence ?? 0,
+        rawText: unid?.rawText || '',
+        notes: unid?.notes || '',
+        deduplicated: false,
+        needsReview: true,
+        warningMessages: uniqueRowWarnings
+      });
+    }
+  }
+
+  // Garante no máximo 1 volta mais rápida marcada inicialmente na grade de conferência
+  let flAssigned = false;
+  for (const row of conferenceGrid) {
+    if (row.fastestLap) {
+      if (!flAssigned && row.status !== 'DSQ') {
+        flAssigned = true;
+      } else {
+        row.fastestLap = false;
+        row.needsReview = true;
+      }
+    }
+  }
+
+  const blockingWarnings = warnings.filter((w) => w.severity === 'error' || w.severity === 'warning');
+
   return {
     rows: mergedRows,
-    issues,
-    requiresHumanReview: issues.length > 0 || mergedRows.length < GRID_SIZE,
-    completeGrid: mergedRows.length === GRID_SIZE && issues.length === 0
+    warnings,
+    issues: blockingWarnings, // Compatibilidade retroativa com testes da Etapa 1
+    missingMiddlePositions,
+    conferenceGrid,
+    extractedCount: mergedRows.length,
+    requiresHumanReview: warnings.length > 0 || mergedRows.length < GRID_SIZE,
+    completeGrid: mergedRows.length === GRID_SIZE && blockingWarnings.length === 0
   };
 }
 
-export function validateVisionUploadDescriptor(payload) {
+export function validateVisionUploadDescriptor(payload, { requireImageData = false } = {}) {
   if (!payload || typeof payload !== 'object') {
-    throw new Error('Payload de preparação de envio inválido.');
+    throw new Error('Payload de envio de imagem inválido.');
   }
   const { roundId, captureScope, images } = payload;
   if (!roundId || typeof roundId !== 'string') {
     throw new Error('Selecione uma etapa válida do calendário.');
   }
-  if (!VISION_CAPTURE_SCOPES.some((s) => s.id === captureScope)) {
-    throw new Error('Selecione o tipo de sessão (Classificação, Corrida ou Fluxo Unificado).');
+  if (!ACCEPTED_SCOPE_IDS.has(String(captureScope || ''))) {
+    throw new Error('Selecione o tipo de sessão (Classificação ou Corrida Principal).');
   }
   if (!Array.isArray(images) || images.length < 1 || images.length > MAX_VISION_IMAGES) {
     throw new Error(`Selecione 1 ou ${MAX_VISION_IMAGES} imagens antes de continuar.`);
@@ -201,13 +470,23 @@ export function validateVisionUploadDescriptor(payload) {
   for (let i = 0; i < images.length; i += 1) {
     const img = images[i];
     if (!img || typeof img !== 'object') {
-      throw new Error(`Metadados inválidos na imagem ${i + 1}.`);
+      throw new Error(`Dados inválidos na imagem ${i + 1}.`);
     }
     if (img.mimeType && !ACCEPTED_IMAGE_MIMES.includes(img.mimeType)) {
       throw new Error(`Formato não suportado na imagem ${i + 1} (${img.mimeType}).`);
     }
     if (typeof img.sizeBytes !== 'number' || img.sizeBytes <= 0 || img.sizeBytes > MAX_IMAGE_BYTES) {
-      throw new Error(`Tamanho inválido na imagem ${i + 1} (máximo de 10 MB por foto).`);
+      throw new Error(`A imagem ${i + 1} excede o limite de ${(MAX_IMAGE_BYTES / (1024 * 1024)).toFixed(0)} MB após compressão.`);
+    }
+    if (requireImageData) {
+      if (typeof img.base64Data !== 'string' || img.base64Data.length < 32) {
+        throw new Error(`Conteúdo da imagem ${i + 1} ausente ou corrompido.`);
+      }
+      // Estimativa de bytes decodificados a partir do tamanho base64
+      const approxBytes = Math.ceil((img.base64Data.length * 3) / 4);
+      if (approxBytes > MAX_IMAGE_BYTES) {
+        throw new Error(`O payload da imagem ${i + 1} excede ${(MAX_IMAGE_BYTES / (1024 * 1024)).toFixed(0)} MB.`);
+      }
     }
   }
   return true;

@@ -872,6 +872,94 @@ export class ChampionshipHub extends DurableObject {
     return this.ctx.blockConcurrencyWhile(async () => this.buildSnapshot(championshipId));
   }
 
+  async acquireVisionContext({ lockId, championshipId = null, roundId }) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const safeLockId = validateRequestId(lockId);
+      const champId = sanitizeText(championshipId || this.getActiveChampionshipId(), 64);
+      const safeRoundId = sanitizeText(roundId, 64);
+      let contextData = null;
+
+      this.ctx.storage.transactionSync(() => {
+        const now = Date.now();
+        this.sql.exec('DELETE FROM RoundSubmissionLocks WHERE expires_at <= ?', now);
+
+        const round = this.sql.exec(
+          `SELECT r.id, r.round_number, r.status, c.name AS circuit_name, c.grand_prix
+           FROM ChampionshipRounds r
+           INNER JOIN Circuits c ON c.id = r.circuit_id
+           WHERE r.id = ? AND r.championship_id = ?`,
+          safeRoundId,
+          champId
+        ).toArray()[0];
+        requireValue(round, 'NOT_FOUND', 404, 'Selecione uma etapa válida cadastrada no calendário.');
+
+        const activeLock = this.sql.exec(
+          'SELECT locked_by FROM RoundSubmissionLocks WHERE round_id = ? AND expires_at > ?',
+          safeRoundId,
+          now
+        ).toArray()[0];
+        requireValue(!activeLock || activeLock.locked_by === safeLockId, 'ROUND_LOCKED', 409);
+
+        this.sql.exec(
+          `INSERT INTO RoundSubmissionLocks (round_id, locked_by, expires_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(round_id) DO UPDATE SET locked_by = excluded.locked_by, expires_at = excluded.expires_at`,
+          safeRoundId,
+          safeLockId,
+          now + 45000
+        );
+
+        const participants = this.sql.exec(
+          `SELECT id, name, driver_id AS driverId
+           FROM Participants
+           WHERE championship_id = ? AND status = 'ACTIVE'`,
+          champId
+        ).toArray();
+
+        const priorQualRows = this.sql.exec(
+          `SELECT p.driver_id, p.qualifying_position
+           FROM RacePositions p
+           INNER JOIN RaceResults r ON r.id = p.race_result_id
+           WHERE r.championship_id = ? AND r.round_id = ? AND p.qualifying_position IS NOT NULL`,
+          champId,
+          safeRoundId
+        ).toArray();
+
+        const priorQualifying = {};
+        for (const row of priorQualRows) {
+          priorQualifying[row.driver_id] = row.qualifying_position;
+        }
+
+        contextData = {
+          championshipId: champId,
+          round: {
+            id: round.id,
+            roundNumber: round.round_number,
+            status: round.status,
+            circuitName: round.circuit_name,
+            grandPrix: round.grand_prix
+          },
+          participants,
+          priorQualifying
+        };
+      });
+
+      return contextData;
+    });
+  }
+
+  async releaseVisionLock({ lockId, roundId }) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      if (!lockId || !roundId) return { released: false };
+      this.sql.exec(
+        'DELETE FROM RoundSubmissionLocks WHERE round_id = ? AND locked_by = ?',
+        String(roundId),
+        String(lockId)
+      );
+      return { released: true };
+    });
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/v1/ws') {

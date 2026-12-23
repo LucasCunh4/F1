@@ -17,6 +17,11 @@ export const ERROR_MESSAGES = Object.freeze({
   DUPLICATE_FINISH_POSITION: 'Dois pilotos não podem ocupar a mesma posição final classificada.',
   DUPLICATE_QUALIFYING_POSITION: 'Dois pilotos não podem ocupar a mesma posição no grid de largada.',
   MULTIPLE_FASTEST_LAPS: 'Apenas um piloto pode registrar a volta mais rápida da corrida.',
+  GEMINI_KEY_MISSING: 'A chave secreta GEMINI_API_KEY não está configurada no servidor Cloudflare Workers.',
+  VISION_RATE_LIMIT: 'Limite temporário da API Gemini atingido. Aguarde alguns segundos e tente novamente.',
+  VISION_AUTH_ERROR: 'Falha de autenticação com a API Gemini. Verifique a chave GEMINI_API_KEY no Cloudflare.',
+  VISION_UNREADABLE: 'Não foi possível extrair posições válidas das imagens enviadas. Tente uma foto mais nítida.',
+  VISION_UPSTREAM_ERROR: 'Serviço de leitura por IA temporariamente indisponível. Tente novamente ou preencha manualmente.',
   RATE_LIMIT: 'Muitas operações seguidas. Aguarde alguns instantes.',
   INTERNAL_ERROR: 'Não foi possível concluir a operação no servidor.'
 });

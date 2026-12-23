@@ -1,0 +1,137 @@
+name: APK Android F1 25 Campeonato
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'shared/**'
+      - 'android/**'
+      - 'ferramentas/**'
+      - 'package*.json'
+      - 'capacitor.config.json'
+      - 'android-identity.json'
+      - '.github/workflows/android-apk.yml'
+
+concurrency:
+  group: f125-apk-build
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Conferir Secrets de assinatura persistente
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set +x
+          test -n "$KEYSTORE" && test -n "$STORE_PASSWORD" && test -n "$KEY_PASSWORD" && test -n "$KEY_ALIAS" || {
+            echo 'Faltam Secrets da assinatura Android (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_PASSWORD, ANDROID_KEY_ALIAS). Consulte ANDROID.md.' >&2
+            exit 1
+          }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+
+      - name: Instalar Android SDK 36
+        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
+
+      - name: Instalar dependências fixadas
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Alocar versão monotônica acima das Releases
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ferramentas/versao_android.py >> "$GITHUB_OUTPUT"
+
+      - name: Restaurar assinatura persistente em diretório temporário isolado
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set +x
+          umask 077
+          signing_dir="$RUNNER_TEMP/f125-signing"
+          mkdir -p "$signing_dir"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$signing_dir/f125-keystore.p12"
+          printf '%s' "$STORE_PASSWORD" > "$signing_dir/store.password"
+          printf '%s' "$KEY_PASSWORD" > "$signing_dir/key.password"
+          printf '%s' "$KEY_ALIAS" > "$signing_dir/alias.txt"
+
+      - name: Compilar web, sincronizar Capacitor e assinar APK Release
+        id: build
+        run: |
+          python3 ferramentas/compilar_android.py \
+            --secrets-dir "$RUNNER_TEMP/f125-signing" \
+            --code '${{ steps.version.outputs.code }}' \
+            --name '${{ steps.version.outputs.name }}'
+
+      - name: Upload direto do APK (sem compactação ZIP)
+        id: apk_download
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          path: artifacts/f1-25-campeonato.apk
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Guardar metadados SHA-256 do APK separadamente
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: metadados-apk-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/f1-25-campeonato.json
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publicar Release com APK direto
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NAME: ${{ steps.version.outputs.name }}
+          RELEASE_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          python3 ferramentas/notas_release.py "$RELEASE_NAME" "$RELEASE_CODE" > "$RUNNER_TEMP/f125-release.md"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$RELEASE_NAME" >/dev/null; then
+            echo 'Tag já existe; publicação interrompida para preservar imutabilidade.' >&2
+            exit 1
+          else
+            ref_status=$?
+            test "$ref_status" -eq 2 || exit "$ref_status"
+          fi
+          gh release create "v$RELEASE_NAME" \
+            "artifacts/f1-25-campeonato.apk" \
+            "artifacts/f1-25-campeonato.json" \
+            --target "$GITHUB_SHA" \
+            --title "F1 25 Campeonato v$RELEASE_NAME" \
+            --prerelease \
+            --notes-file "$RUNNER_TEMP/f125-release.md"
+
+      - name: Limpar material de assinatura do runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/f125-signing"

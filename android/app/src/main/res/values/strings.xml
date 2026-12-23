@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">F1 25 Campeonato</string>
+    <string name="title_activity_main">F1 25 Campeonato</string>
+    <string name="package_name">com.lucascunha.f125.campeonato</string>
+    <string name="custom_url_scheme">com.lucascunha.f125.campeonato</string>
+</resources>

@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>F1 25 Campeonato — Telemetria, Classificação e Etapas</title>
+  <meta name="description" content="Plataforma oficial de gerenciamento de campeonatos particulares de F1 25 com classificação em tempo real, calendário editável, estatísticas individuais de telemetria e captura de resultados.">
+  <meta name="theme-color" content="#08090D">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700;800&family=Titillium+Web:ital,wght@0,400;0,600;0,700;0,900;1,700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles/index.css">
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Faixa de aviso exclusiva quando o Modo Demonstração está ativo -->
+    <div id="demoBanner" class="demo-banner hidden" role="status" aria-live="polite">
+      <div class="demo-banner-content">
+        <span class="demo-badge">DADOS DEMONSTRATIVOS</span>
+        <p>Visualização ilustrativa totalmente isolada. Nenhum dado de exemplo é misturado ao campeonato oficial no banco.</p>
+      </div>
+      <button id="exitDemoBtn" type="button" class="btn btn-xs btn-outline">Voltar ao Oficial</button>
+    </div>
+
+    <!-- Cabeçalho esportivo e status de sincronização em tempo real -->
+    <header class="top-header">
+      <div class="brand-cluster">
+        <div class="f1-mark" aria-hidden="true">
+          <span class="f1-mark-stripe"></span>
+          <span class="f1-mark-text">F1<span>25</span></span>
+        </div>
+        <div class="champ-identity">
+          <div class="champ-eyebrow">
+            <span id="headerSeasonBadge" class="season-tag">TEMPORADA 2025</span>
+            <span id="syncStatusPill" class="sync-pill sync-connecting" role="status">
+              <span class="sync-dot"></span>
+              <span id="syncStatusText">CONECTANDO</span>
+            </span>
+          </div>
+          <h1 id="headerChampionshipName" class="champ-title">Campeonato F1 25</h1>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="toggleDemoBtn" type="button" class="btn btn-sm btn-ghost" title="Alternar pré-visualização com dados demonstrativos isolados">
+          <span id="toggleDemoLabel">Modo Demo</span>
+        </button>
+        <button id="openLeagueModalBtn" type="button" class="btn btn-sm btn-secondary">
+          Pilotos &amp; Liga
+        </button>
+      </div>
+    </header>
+
+    <!-- Conteúdo dinâmico das 4 áreas principais -->
+    <main id="mainContent" class="main-content" tabindex="-1">
+      <!-- 1. INÍCIO — CAMPEONATO -->
+      <section id="view-home" class="app-view active" aria-label="Início e Classificação do Campeonato"></section>
+
+      <!-- 2. CALENDÁRIO — ETAPAS -->
+      <section id="view-calendar" class="app-view hidden" aria-label="Calendário de Etapas"></section>
+
+      <!-- 3. ESTATÍSTICAS INDIVIDUAIS -->
+      <section id="view-stats" class="app-view hidden" aria-label="Estatísticas Individuais"></section>
+
+      <!-- 4. ENVIAR RESULTADO -->
+      <section id="view-submit" class="app-view hidden" aria-label="Enviar Resultado da Etapa"></section>
+    </main>
+
+    <!-- Barra de navegação inferior (Mobile-First) -->
+    <nav class="bottom-nav" aria-label="Navegação principal">
+      <button id="navBtn-home" type="button" class="nav-item active" data-tab="home" aria-current="page">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4Z"/>
+          <path d="M7 6H4v2a3 3 0 0 0 3 3M17 6h3v2a3 3 0 0 1-3 3"/>
+        </svg>
+        <span class="nav-label">Início</span>
+      </button>
+
+      <button id="navBtn-calendar" type="button" class="nav-item" data-tab="calendar">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="17" rx="2"/>
+          <path d="M16 2v4M8 2v4M3 10h18M8 14h3M13 14h3M8 18h3"/>
+        </svg>
+        <span class="nav-label">Calendário</span>
+      </button>
+
+      <button id="navBtn-stats" type="button" class="nav-item" data-tab="stats">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>
+        </svg>
+        <span class="nav-label">Estatísticas</span>
+      </button>
+
+      <button id="navBtn-submit" type="button" class="nav-item" data-tab="submit">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z"/>
+          <circle cx="12" cy="13" r="3.5"/>
+        </svg>
+        <span class="nav-label">Enviar resultado</span>
+      </button>
+    </nav>
+
+    <!-- Modal de Gestão de Campeonato, Participantes Humanos e Conexão -->
+    <div id="leagueModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="leagueModalTitle">
+      <div class="modal-sheet">
+        <div class="modal-header">
+          <div>
+            <span class="section-kicker">CONFIGURAÇÃO DA LIGA</span>
+            <h2 id="leagueModalTitle" class="modal-title">Campeonato &amp; Participantes</h2>
+          </div>
+          <button id="closeLeagueModalBtn" type="button" class="icon-close-btn" aria-label="Fechar janela">✕</button>
+        </div>
+        <div id="leagueModalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Modal de Detalhes Completos de Etapa Concluída -->
+    <div id="roundModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="roundModalTitle">
+      <div class="modal-sheet modal-sheet-wide">
+        <div class="modal-header">
+          <div>
+            <span id="roundModalKicker" class="section-kicker">RESULTADO OFICIAL DA ETAPA</span>
+            <h2 id="roundModalTitle" class="modal-title">Detalhes da Etapa</h2>
+          </div>
+          <button id="closeRoundModalBtn" type="button" class="icon-close-btn" aria-label="Fechar detalhes da etapa">✕</button>
+        </div>
+        <div id="roundModalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Toast de feedback não bloqueante -->
+    <div id="appToast" class="app-toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <!-- COMPAT_INJECTION_POINT -->
+  <script src="app.bundle.js"></script>
+</body>
+</html>

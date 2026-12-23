@@ -1,0 +1,9 @@
+{
+  "applicationId": "com.lucascunha.f125.campeonato",
+  "appName": "F1 25 Campeonato",
+  "origin": "https://localhost",
+  "certificateSha256": "CONFIGURE_WITH_F125_PERSISTENT_KEYSTORE",
+  "firstVersionName": "0.1.0",
+  "firstVersionCode": 100,
+  "signingGeneration": 1
+}

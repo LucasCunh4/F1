@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Faixa diagonal esportiva F1 Racing Red -->
+    <path
+        android:fillColor="#E10600"
+        android:pathData="M24,68 L37,40 L84,40 L79,50 L43,50 L35,68 Z" />
+    <path
+        android:fillColor="#E10600"
+        android:pathData="M42,68 L48,55 L76,55 L72,63 L53,63 L50,68 Z" />
+    <!-- Barra de velocidade lateral branca -->
+    <path
+        android:fillColor="#F5F7FA"
+        android:pathData="M74,68 L87,40 L93,40 L80,68 Z" />
+</vector>

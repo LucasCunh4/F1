@@ -1,10 +1,30 @@
 // Módulo de sincronização em tempo real (WebSocket + fallback HTTP REST).
-// Segue a arquitetura do Panelinha: o banco SQLite no Durable Object é a única fonte oficial.
+// O banco SQLite no Durable Object é a única fonte oficial de verdade.
 // Nenhum resultado oficial é gravado ou lido de localStorage.
 
-import { getServerBaseUrl, getClientActorLabel } from './config.mjs';
+import {
+  getApiBaseUrl,
+  getServerBaseUrl,
+  getWebSocketUrl,
+  getEffectiveActorName,
+  getStoredAdminPin,
+  clearStoredAdminPin
+} from './config.mjs';
 
 const PROTOCOL_VERSION = 1;
+
+const ADMIN_PROTECTED_COMMANDS = new Set([
+  'create-championship',
+  'select-championship',
+  'update-championship',
+  'upsert-participant',
+  'remove-participant',
+  'add-round',
+  'update-round',
+  'reorder-rounds',
+  'remove-round',
+  'delete-round-result'
+]);
 
 function createUid() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -16,7 +36,7 @@ function createUid() {
 export function createRealtimeClient() {
   let socket = null;
   let officialState = null;
-  let connectionStatus = 'idle'; // 'idle' | 'connecting' | 'connected' | 'http-ready' | 'reconnecting' | 'offline' | 'unconfigured'
+  let connectionStatus = 'idle'; // 'idle' | 'connecting' | 'connected' | 'http-ready' | 'reconnecting' | 'offline'
   let lastError = '';
   let epoch = 0;
   let reconnectTimer = null;
@@ -43,7 +63,11 @@ export function createRealtimeClient() {
 
   function applyIncomingState(nextState, event = null) {
     if (!nextState) return;
-    if (!officialState || nextState.version >= officialState.version || nextState.activeChampionship?.id !== officialState.activeChampionship?.id) {
+    if (
+      !officialState ||
+      nextState.version >= officialState.version ||
+      nextState.activeChampionship?.id !== officialState.activeChampionship?.id
+    ) {
       officialState = nextState;
     }
     notify(event);
@@ -57,22 +81,33 @@ export function createRealtimeClient() {
     pendingCommands.clear();
   }
 
-  async function fetchJson(path, { method = 'GET', body = null, timeoutMs = 12000 } = {}) {
-    const base = getServerBaseUrl();
-    if (!base) {
-      const err = new Error('Servidor do campeonato ainda não configurado neste dispositivo.');
-      err.code = 'UNCONFIGURED';
-      throw err;
-    }
+  async function fetchJson(
+    path,
+    { method = 'GET', body = null, timeoutMs = 12000, adminPin = null, includeStoredAdminPin = false } = {}
+  ) {
+    const base = getApiBaseUrl();
+    const url = `${base}${path}`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+    const headers = {};
+    if (body !== null && body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    const effectivePin = adminPin !== null && adminPin !== undefined
+      ? String(adminPin).trim()
+      : (includeStoredAdminPin ? getStoredAdminPin() : '');
+    if (effectivePin) {
+      headers['X-Admin-Pin'] = effectivePin;
+    }
+
     try {
-      const response = await fetch(`${base}${path}`, {
+      const response = await fetch(url, {
         method,
         cache: 'no-store',
         signal: controller.signal,
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
-        body: body ? JSON.stringify(body) : undefined
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        body: body !== null && body !== undefined ? JSON.stringify(body) : undefined
       });
       const rawText = await response.text();
       let data = null;
@@ -88,6 +123,12 @@ export function createRealtimeClient() {
       if (!response.ok) {
         if (data?.state) {
           applyIncomingState(data.state);
+        }
+        if (
+          includeStoredAdminPin &&
+          (data?.code === 'ADMIN_PIN_INVALID' || data?.code === 'ADMIN_PIN_REQUIRED')
+        ) {
+          clearStoredAdminPin();
         }
         const err = new Error(data?.message || 'Falha na comunicação com o servidor.');
         err.code = data?.code || 'HTTP_ERROR';
@@ -139,14 +180,6 @@ export function createRealtimeClient() {
       socket = null;
     }
 
-    const base = getServerBaseUrl();
-    if (!base) {
-      connectionStatus = 'unconfigured';
-      lastError = 'Configure a URL do Cloudflare Worker em Pilotos & Liga para sincronizar o APK.';
-      notify();
-      return;
-    }
-
     connectionStatus = 'connecting';
     lastError = '';
     notify();
@@ -169,7 +202,7 @@ export function createRealtimeClient() {
 
     // Abre canal WebSocket em tempo real
     try {
-      const wsUrl = `${base.replace(/^http/i, 'ws')}/v1/ws`;
+      const wsUrl = getWebSocketUrl();
       const ws = new WebSocket(wsUrl);
       socket = ws;
 
@@ -248,12 +281,40 @@ export function createRealtimeClient() {
     }
   }
 
-  async function sendCommand(type, data = {}, { useOptimisticVersion = true } = {}) {
+  async function verifyAdminPin(pin) {
+    return fetchJson('/v1/admin/verify', {
+      method: 'POST',
+      adminPin: pin,
+      body: {}
+    });
+  }
+
+  async function sendCommand(
+    type,
+    data = {},
+    { useOptimisticVersion = true, requiresAdmin = false, adminPin = null } = {}
+  ) {
     const id = createUid();
     const expectedVersion = useOptimisticVersion && officialState ? officialState.version : null;
-    const actorName = getClientActorLabel() || null;
+    const actorName = getEffectiveActorName(
+      officialState?.participants || [],
+      officialState?.drivers || []
+    );
 
-    if (socket && socket.readyState === WebSocket.OPEN && connectionStatus === 'connected') {
+    const storedPin = getStoredAdminPin();
+    const mustUseHttpWithPin =
+      requiresAdmin ||
+      ADMIN_PROTECTED_COMMANDS.has(type) ||
+      Boolean(adminPin) ||
+      (type === 'save-round-result' && Boolean(storedPin));
+
+    // Comandos protegidos sempre trafegam por HTTP para envio seguro do cabeçalho X-Admin-Pin
+    if (
+      !mustUseHttpWithPin &&
+      socket &&
+      socket.readyState === WebSocket.OPEN &&
+      connectionStatus === 'connected'
+    ) {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pendingCommands.delete(id);
@@ -273,9 +334,10 @@ export function createRealtimeClient() {
       });
     }
 
-    // Fallback HTTP transacional caso o WebSocket esteja reconectando
     const response = await fetchJson('/v1/command', {
       method: 'POST',
+      adminPin,
+      includeStoredAdminPin: true,
       body: {
         id,
         type,
@@ -292,7 +354,10 @@ export function createRealtimeClient() {
 
   async function prepareVisionUpload(payload) {
     const id = createUid();
-    const actorName = getClientActorLabel() || null;
+    const actorName = getEffectiveActorName(
+      officialState?.participants || [],
+      officialState?.drivers || []
+    );
     return fetchJson('/v1/vision/prepare', {
       method: 'POST',
       timeoutMs: 58000,
@@ -319,6 +384,7 @@ export function createRealtimeClient() {
 
   return {
     connect,
+    verifyAdminPin,
     sendCommand,
     prepareVisionUpload,
     subscribe(fn) {

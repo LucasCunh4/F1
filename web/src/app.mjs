@@ -15,10 +15,20 @@ import {
   validateVisionUploadDescriptor
 } from '../../shared/vision-contract.mjs';
 import {
+  PRODUCTION_API_URL,
+  isNativeAndroidRuntime,
   getServerBaseUrl,
+  getServerBaseUrlOverride,
   setServerBaseUrlOverride,
   getClientActorLabel,
-  setClientActorLabel
+  setClientActorLabel,
+  resolveActiveUserProfile,
+  saveUserProfileParticipant,
+  saveUserProfileVisitor,
+  getEffectiveActorName,
+  isAdminUnlocked,
+  setStoredAdminPin,
+  clearStoredAdminPin
 } from './config.mjs';
 import { createRealtimeClient } from './connection.mjs';
 import { buildIsolatedDemoState } from './demo-data.mjs';
@@ -113,6 +123,27 @@ const uiState = {
   roundDetailModalId: null,
   roundDetailTab: 'RACE', // 'RACE' | 'QUALIFYING'
   leagueModalOpen: false,
+  profileModalOpen: false,
+  profileAutoPrompted: false,
+
+  adminPinModal: {
+    open: false,
+    reason: '',
+    error: '',
+    busy: false,
+    showPin: false,
+    resolve: null
+  },
+
+  confirmModal: {
+    open: false,
+    kicker: 'CONFIRMAÇÃO',
+    title: '',
+    message: '',
+    confirmLabel: 'Confirmar',
+    danger: true,
+    resolve: null
+  },
 
   // Aba 4: Enviar resultado + Gemini Vision
   submitRoundId: '',
@@ -145,6 +176,20 @@ function getActiveData() {
     return demoDataset;
   }
   return client.current.state || createEmptyFallbackState();
+}
+
+function getUserProfile(data = getActiveData()) {
+  return resolveActiveUserProfile(data.participants || [], data.drivers || []);
+}
+
+function getMyParticipantId(data = getActiveData()) {
+  const profile = getUserProfile(data);
+  return profile.mode === 'participant' ? profile.participant?.id || null : null;
+}
+
+function getMyDriverId(data = getActiveData()) {
+  const profile = getUserProfile(data);
+  return profile.mode === 'participant' ? profile.participant?.driverId || null : null;
 }
 
 function buildDefaultManualRows(data, roundId) {
@@ -188,11 +233,34 @@ function renderHeader() {
   const data = getActiveData();
   const conn = client.current;
   const champ = data.activeChampionship;
+  const profile = getUserProfile(data);
 
   document.getElementById('headerChampionshipName').textContent =
     champ?.name || 'Campeonato F1 25';
   document.getElementById('headerSeasonBadge').textContent =
     `TEMPORADA ${champ?.season || 2025} · ${formatChampStatus(champ?.status).toUpperCase()}`;
+
+  const organizerBtn = document.getElementById('organizerStatusBtn');
+  if (organizerBtn) {
+    organizerBtn.classList.toggle('hidden', uiState.demoMode || !isAdminUnlocked());
+  }
+
+  const profileDot = document.getElementById('headerProfileDot');
+  const profileLabel = document.getElementById('headerProfileLabel');
+  if (profileDot && profileLabel) {
+    if (profile.mode === 'participant' && profile.participant) {
+      profileDot.classList.remove('hidden');
+      profileDot.style.setProperty('--profile-color', profile.driver?.teamColor || '#00D2BE');
+      const codeSuffix = profile.driver?.code ? ` · ${profile.driver.code}` : '';
+      profileLabel.textContent = `${profile.participant.name}${codeSuffix}`;
+    } else if (profile.mode === 'visitor') {
+      profileDot.classList.add('hidden');
+      profileLabel.textContent = '👁 Visitante';
+    } else {
+      profileDot.classList.add('hidden');
+      profileLabel.textContent = '👤 Perfil';
+    }
+  }
 
   const demoBanner = document.getElementById('demoBanner');
   const toggleDemoBtn = document.getElementById('toggleDemoBtn');
@@ -225,9 +293,6 @@ function renderHeader() {
   } else if (conn.status === 'connecting' || conn.status === 'reconnecting') {
     syncPill.classList.add('sync-connecting');
     syncText.textContent = 'SINCRONIZANDO...';
-  } else if (conn.status === 'unconfigured') {
-    syncPill.classList.add('sync-offline');
-    syncText.textContent = 'CONFIGURAR SERVIDOR';
   } else {
     syncPill.classList.add('sync-offline');
     syncText.textContent = 'SEM CONEXÃO';
@@ -241,6 +306,7 @@ function renderHomeView() {
   const container = document.getElementById('view-home');
   const data = getActiveData();
   const standings = data.standings || [];
+  const myDriverId = getMyDriverId(data);
   const completedRounds = data.rounds.filter((r) => r.status === 'COMPLETED');
   const nextRound = data.rounds.find((r) => r.status === 'NEXT') || null;
   const lastCompletedRound = completedRounds.length > 0
@@ -264,7 +330,7 @@ function renderHomeView() {
         <span class="section-kicker">FONTE OFICIAL COMPARTILHADA</span>
         <h2 class="section-title" style="font-size:1.02rem">Servidor oficial não conectado</h2>
         <p style="margin:6px 0 12px;font-size:0.84rem;color:var(--text-secondary)">
-          Este aplicativo nunca grava resultados oficiais apenas no aparelho local. Conecte ao Cloudflare Worker em <strong>Pilotos &amp; Liga</strong> ou ative o <strong>Modo Demo</strong> para explorar todos os gráficos e recursos visuais.
+          Este aplicativo nunca grava resultados oficiais apenas no aparelho local. Verifique sua conexão ou configure o servidor em <strong>Pilotos &amp; Liga</strong>, ou ative o <strong>Modo Demo</strong> para explorar os recursos visuais.
         </p>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn btn-sm btn-primary" data-action="open-league-modal">Configurar Servidor / Liga</button>
@@ -274,16 +340,18 @@ function renderHomeView() {
     `
     : '';
 
+  const leaderIsMe = Boolean(leader && myDriverId && leader.driverId === myDriverId);
   const leaderHtml = leader
     ? `
       <div class="podium-grid">
-        <article class="leader-card" style="--team-color:${escapeHtml(leader.teamColor)}">
+        <article class="leader-card ${leaderIsMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(leader.teamColor)}">
           <span class="leader-team-bar"></span>
           <span class="leader-number-watermark">#${escapeHtml(leader.carNumber)}</span>
           <div class="leader-top">
-            <div style="display:flex;align-items:center;gap:8px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <span class="pos-badge pos-1">P1 · LÍDER</span>
               ${leader.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(leader.participantName)}</span>` : ''}
+              ${leaderIsMe ? `<span class="me-badge">VOCÊ</span>` : ''}
             </div>
             <span class="season-tag">CLASSIFICAÇÃO GERAL</span>
           </div>
@@ -311,12 +379,16 @@ function renderHomeView() {
           ${[second, third].map((entry, idx) => {
             if (!entry) return '';
             const posNum = idx + 2;
+            const entryIsMe = Boolean(myDriverId && entry.driverId === myDriverId);
             return `
-              <article class="chaser-card" style="--team-color:${escapeHtml(entry.teamColor)}">
+              <article class="chaser-card ${entryIsMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(entry.teamColor)}">
                 <span class="leader-team-bar"></span>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
                   <span class="pos-badge pos-${posNum}">P${posNum}</span>
-                  ${entry.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(entry.participantName)}</span>` : `<span class="season-tag">IA</span>`}
+                  <div style="display:flex;align-items:center;gap:5px">
+                    ${entryIsMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+                    ${entry.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(entry.participantName)}</span>` : `<span class="season-tag">IA</span>`}
+                  </div>
                 </div>
                 <h3 class="chaser-name">${escapeHtml(entry.flag)} ${escapeHtml(entry.driverName)}</h3>
                 <div class="team-inline" style="--team-color:${escapeHtml(entry.teamColor)};font-size:0.78rem">
@@ -405,32 +477,36 @@ function renderHomeView() {
     `;
 
   const rowsHtml = filteredStandings.length > 0
-    ? filteredStandings.map((row) => `
-        <div class="standings-row ${row.isParticipant ? 'is-human' : ''}" style="--team-color:${escapeHtml(row.teamColor)}">
-          <div class="st-pos ${row.position <= 3 ? `top-${row.position}` : ''}">${row.position}</div>
-          <div class="st-driver-cell">
-            <span class="st-team-stripe"></span>
-            <div class="st-driver-info">
-              <div class="st-driver-line">
-                <span>${escapeHtml(row.flag)}</span>
-                <span class="st-driver-name">${escapeHtml(row.driverName)}</span>
-                ${row.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(row.participantName)}</span>` : ''}
-              </div>
-              <div class="st-subline">
-                <span>${escapeHtml(row.teamName)}</span>
-                ${row.tieBreakNote ? `<span class="tiebreak-chip">• ${escapeHtml(row.tieBreakNote)}</span>` : ''}
+    ? filteredStandings.map((row) => {
+        const isMe = Boolean(myDriverId && row.driverId === myDriverId);
+        return `
+          <div class="standings-row ${row.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(row.teamColor)}">
+            <div class="st-pos ${row.position <= 3 ? `top-${row.position}` : ''}">${row.position}</div>
+            <div class="st-driver-cell">
+              <span class="st-team-stripe"></span>
+              <div class="st-driver-info">
+                <div class="st-driver-line">
+                  <span>${escapeHtml(row.flag)}</span>
+                  <span class="st-driver-name">${escapeHtml(row.driverName)}</span>
+                  ${row.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(row.participantName)}</span>` : ''}
+                  ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+                </div>
+                <div class="st-subline">
+                  <span>${escapeHtml(row.teamName)}</span>
+                  ${row.tieBreakNote ? `<span class="tiebreak-chip">• ${escapeHtml(row.tieBreakNote)}</span>` : ''}
+                </div>
               </div>
             </div>
+            <div class="desktop-only" style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(row.teamName)}</div>
+            <div class="st-num">${row.wins}</div>
+            <div class="st-num">${row.podiums}</div>
+            <div class="st-num desktop-only">${row.gapToLeader === 0 ? '—' : `-${row.gapToLeader}`}</div>
+            <div style="text-align:right">
+              <span class="st-pts-pill">${row.totalPoints}</span>
+            </div>
           </div>
-          <div class="desktop-only" style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(row.teamName)}</div>
-          <div class="st-num">${row.wins}</div>
-          <div class="st-num">${row.podiums}</div>
-          <div class="st-num desktop-only">${row.gapToLeader === 0 ? '—' : `-${row.gapToLeader}`}</div>
-          <div style="text-align:right">
-            <span class="st-pts-pill">${row.totalPoints}</span>
-          </div>
-        </div>
-      `).join('')
+        `;
+      }).join('')
     : `
       <div class="empty-state" style="border:0">
         <h3>Nenhum participante vinculado ainda</h3>
@@ -649,8 +725,19 @@ function renderStatsView() {
     return;
   }
 
+  const myParticipantId = getMyParticipantId(data);
+  const orderedParticipants = myParticipantId
+    ? [
+        ...participants.filter((p) => p.id === myParticipantId),
+        ...participants.filter((p) => p.id !== myParticipantId)
+      ]
+    : participants;
+
   if (!uiState.selectedParticipantId || !participants.some((p) => p.id === uiState.selectedParticipantId)) {
-    uiState.selectedParticipantId = participants[0].id;
+    uiState.selectedParticipantId =
+      (myParticipantId && participants.some((p) => p.id === myParticipantId))
+        ? myParticipantId
+        : orderedParticipants[0].id;
   }
 
   // Recomputa dinamicamente a partir das etapas confirmadas para suportar filtro instantâneo por circuito
@@ -688,6 +775,7 @@ function renderStatsView() {
   const activeScope = profile.selectedCircuit ? profile.selectedCircuit.stats : profile.overall;
   const activeHistory = profile.selectedCircuit ? profile.selectedCircuit.history : profile.chronologicalHistory;
   const teamColor = profile.driver.teamColor || '#E10600';
+  const selectedIsMe = Boolean(myParticipantId && profile.participant.id === myParticipantId);
 
   const circuitIdsInCalendar = Array.from(new Set(data.rounds.map((r) => r.circuitId)));
   const orderedCircuitOptions = [
@@ -713,21 +801,25 @@ function renderStatsView() {
       </div>
     </div>
 
-    <!-- Seletor de Participantes Humanos -->
+    <!-- Seletor de Participantes Humanos (priorizando o perfil selecionado no dispositivo) -->
     <div class="participant-pills" role="tablist" aria-label="Selecionar participante humano">
-      ${participants.map((p) => {
+      ${orderedParticipants.map((p) => {
         const d = p.driver || data.drivers.find((dr) => dr.id === p.driverId);
         const isSelected = p.id === uiState.selectedParticipantId;
+        const isMe = Boolean(myParticipantId && p.id === myParticipantId);
         return `
           <button
             type="button"
-            class="participant-pill-btn ${isSelected ? 'active' : ''}"
+            class="participant-pill-btn ${isSelected ? 'active' : ''} ${isMe ? 'is-me' : ''}"
             data-action="select-stats-participant"
             data-participant-id="${escapeHtml(p.id)}"
           >
             <span style="width:4px;height:28px;border-radius:3px;background:${escapeHtml(d?.teamColor || '#888')}"></span>
             <div>
-              <div style="font-weight:800;font-size:0.88rem">👤 ${escapeHtml(p.name)}</div>
+              <div style="font-weight:800;font-size:0.88rem;display:flex;align-items:center;gap:5px">
+                <span>👤 ${escapeHtml(p.name)}</span>
+                ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+              </div>
               <div style="font-size:0.74rem;color:var(--text-secondary)">${escapeHtml(d?.flag || '')} ${escapeHtml(d?.name || p.driverId)}</div>
             </div>
           </button>
@@ -739,7 +831,10 @@ function renderStatsView() {
     <div class="card" style="margin-bottom:14px;border-left:4px solid ${escapeHtml(teamColor)}">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div>
-          <span class="participant-tag">👤 PARTICIPANTE: ${escapeHtml(profile.participant.name)}</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="participant-tag">👤 PARTICIPANTE: ${escapeHtml(profile.participant.name)}</span>
+            ${selectedIsMe ? `<span class="me-badge">SEU PERFIL</span>` : ''}
+          </div>
           <h3 style="margin:6px 0 2px;font-size:1.28rem;font-weight:900">
             ${escapeHtml(profile.driver.flag)} ${escapeHtml(profile.driver.name)}
             <span class="tabular" style="color:var(--text-muted);font-size:0.95rem">#${profile.driver.carNumber}</span>
@@ -897,6 +992,16 @@ function renderStatsView() {
 /* ==========================================================================
    4. TELA ENVIAR RESULTADO (GEMINI VISION + GRADE DE CONFERÊNCIA OFICIAL)
    ========================================================================== */
+function isOverwritingConfirmedSession(round, sessionMode) {
+  if (!round?.result) return false;
+  const status = round.result.processingStatus;
+  if (status === 'CONFIRMED') return true;
+  if (status === 'QUALIFYING_RECORDED' && String(sessionMode || 'FULL').toUpperCase() === 'QUALIFYING_ONLY') {
+    return true;
+  }
+  return false;
+}
+
 function renderSubmitView() {
   const container = document.getElementById('view-submit');
   const data = getActiveData();
@@ -924,6 +1029,8 @@ function renderSubmitView() {
 
   const selectedCount = uiState.visionPhotos.filter(Boolean).length;
   const reviewRowsCount = uiState.manualRows.filter((r) => r.needsReview).length;
+  const selectedRound = rounds.find((r) => r.id === uiState.submitRoundId) || null;
+  const willOverwriteConfirmed = isOverwritingConfirmedSession(selectedRound, uiState.manualSessionMode);
 
   const slotsHtml = [0, 1].map((slotIdx) => {
     const photo = uiState.visionPhotos[slotIdx];
@@ -1114,16 +1221,27 @@ function renderSubmitView() {
         </div>
 
         <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-          <span style="font-size:0.78rem;color:var(--text-secondary)">
-            ${reviewRowsCount > 0 ? `⚠️ ${reviewRowsCount} posição(ões) marcada(s) para revisão.` : '✓ Grade pronta para confirmação oficial.'}
-          </span>
+          <div style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:0.78rem;color:var(--text-secondary)">
+              ${reviewRowsCount > 0 ? `⚠️ ${reviewRowsCount} posição(ões) marcada(s) para revisão.` : '✓ Grade pronta para confirmação oficial.'}
+            </span>
+            ${willOverwriteConfirmed ? `
+              <span style="font-size:0.74rem;color:var(--amber)">
+                🔒 Esta etapa já possui resultado oficial confirmado. Sobrescrever exige PIN de organizador.
+              </span>
+            ` : ''}
+          </div>
           <button type="submit" class="btn btn-primary" ${uiState.demoMode ? 'disabled title="Desative o Modo Demo para gravar no banco oficial"' : ''}>
-            Confirmar e Salvar Resultado Oficial
+            ${willOverwriteConfirmed
+              ? (isAdminUnlocked() ? 'Sobrescrever Resultado Oficial' : '🔒 Sobrescrever Resultado (PIN)')
+              : 'Confirmar e Salvar Resultado Oficial'}
           </button>
         </div>
       </form>
     `
     : '';
+
+  const submitterLabel = getEffectiveActorName(data.participants, data.drivers) || 'Não identificado';
 
   container.innerHTML = `
     <div class="section-header">
@@ -1131,6 +1249,9 @@ function renderSubmitView() {
         <span class="section-kicker">GEMINI VISION &amp; CONFERÊNCIA</span>
         <h2 class="section-title">Enviar Resultado da Etapa</h2>
       </div>
+      <button type="button" class="btn btn-xs btn-secondary" data-action="open-profile-modal">
+        Enviando como: <strong>${escapeHtml(submitterLabel)}</strong> · Trocar
+      </button>
     </div>
 
     <!-- Seleção de Etapa e Captura por Imagem -->
@@ -1259,6 +1380,7 @@ function renderRoundDetailModal() {
   const isQualOnly = round.result.processingStatus === 'QUALIFYING_RECORDED';
   const activeModalTab = isQualOnly ? 'QUALIFYING' : uiState.roundDetailTab;
   const positions = round.result.positions || [];
+  const myDriverId = getMyDriverId(data);
 
   const qualifyingOrdered = [...positions]
     .filter((p) => p.qualifyingPosition !== null)
@@ -1269,8 +1391,15 @@ function renderRoundDetailModal() {
   const body = document.getElementById('roundModalBody');
   body.innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
-      <div style="font-size:0.84rem;color:var(--text-secondary)">
-        ${escapeHtml(round.circuit?.name || '')} · ${escapeHtml(round.circuit?.country || '')}
+      <div style="display:flex;flex-direction:column;gap:5px">
+        <div style="font-size:0.84rem;color:var(--text-secondary)">
+          ${escapeHtml(round.circuit?.name || '')} · ${escapeHtml(round.circuit?.country || '')}
+        </div>
+        ${round.result.submittedBy ? `
+          <div>
+            <span class="submitter-chip">📝 Enviado por: <strong>${escapeHtml(round.result.submittedBy)}</strong></span>
+          </div>
+        ` : ''}
       </div>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <div class="segmented-control">
@@ -1286,6 +1415,9 @@ function renderRoundDetailModal() {
         ${!uiState.demoMode ? `
           <button type="button" class="btn btn-xs btn-outline" data-action="edit-round-result" data-round-id="${escapeHtml(round.id)}">
             Editar Resultado
+          </button>
+          <button type="button" class="btn btn-xs btn-danger" data-action="delete-round-result" data-round-id="${escapeHtml(round.id)}">
+            Excluir Resultado
           </button>
         ` : ''}
       </div>
@@ -1327,12 +1459,13 @@ function renderRoundDetailModal() {
           <div style="text-align:right">PTS</div>
         </div>
         ${raceOrdered.map((p) => {
+          const isMe = Boolean(myDriverId && p.driverId === myDriverId);
           const delta =
             p.status === 'FINISHED' && p.qualifyingPosition !== null
               ? p.qualifyingPosition - p.finishPosition
               : null;
           return `
-            <div class="standings-row ${p.isParticipant ? 'is-human' : ''}" style="grid-template-columns:38px minmax(0,1fr) 58px 66px 64px;--team-color:${escapeHtml(p.teamColor)}">
+            <div class="standings-row ${p.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="grid-template-columns:38px minmax(0,1fr) 58px 66px 64px;--team-color:${escapeHtml(p.teamColor)}">
               <div class="st-pos ${p.finishPosition <= 3 && p.status === 'FINISHED' ? `top-${p.finishPosition}` : ''}">${p.finishPosition}</div>
               <div class="st-driver-cell">
                 <span class="st-team-stripe"></span>
@@ -1341,6 +1474,7 @@ function renderRoundDetailModal() {
                     <span>${escapeHtml(p.flag)}</span>
                     <span class="st-driver-name">${escapeHtml(p.driverName)}</span>
                     ${p.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(p.participantName)}</span>` : ''}
+                    ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
                     ${p.qualifyingPosition === 1 ? `<span class="pole-badge">POLE</span>` : ''}
                     ${p.fastestLap ? `<span class="fl-badge">⏱ VR${p.fastestLapPoints ? ' +1' : ''}</span>` : ''}
                   </div>
@@ -1368,25 +1502,29 @@ function renderRoundDetailModal() {
           <div>PILOTO / EQUIPE</div>
           <div style="text-align:right">DESTAQUE</div>
         </div>
-        ${qualifyingOrdered.length > 0 ? qualifyingOrdered.map((p) => `
-          <div class="standings-row ${p.isParticipant ? 'is-human' : ''}" style="grid-template-columns:44px minmax(0,1fr) 90px;--team-color:${escapeHtml(p.teamColor)}">
-            <div class="st-pos ${p.qualifyingPosition === 1 ? 'top-1' : ''}">P${p.qualifyingPosition}</div>
-            <div class="st-driver-cell">
-              <span class="st-team-stripe"></span>
-              <div class="st-driver-info">
-                <div class="st-driver-line">
-                  <span>${escapeHtml(p.flag)}</span>
-                  <span class="st-driver-name">${escapeHtml(p.driverName)}</span>
-                  ${p.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(p.participantName)}</span>` : ''}
+        ${qualifyingOrdered.length > 0 ? qualifyingOrdered.map((p) => {
+          const isMe = Boolean(myDriverId && p.driverId === myDriverId);
+          return `
+            <div class="standings-row ${p.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="grid-template-columns:44px minmax(0,1fr) 90px;--team-color:${escapeHtml(p.teamColor)}">
+              <div class="st-pos ${p.qualifyingPosition === 1 ? 'top-1' : ''}">P${p.qualifyingPosition}</div>
+              <div class="st-driver-cell">
+                <span class="st-team-stripe"></span>
+                <div class="st-driver-info">
+                  <div class="st-driver-line">
+                    <span>${escapeHtml(p.flag)}</span>
+                    <span class="st-driver-name">${escapeHtml(p.driverName)}</span>
+                    ${p.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(p.participantName)}</span>` : ''}
+                    ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+                  </div>
+                  <div class="st-subline">${escapeHtml(p.teamName)}</div>
                 </div>
-                <div class="st-subline">${escapeHtml(p.teamName)}</div>
+              </div>
+              <div style="text-align:right">
+                ${p.qualifyingPosition === 1 ? `<span class="pole-badge">POLE POSITION</span>` : '<span style="font-size:0.75rem;color:var(--text-muted)">0 pts</span>'}
               </div>
             </div>
-            <div style="text-align:right">
-              ${p.qualifyingPosition === 1 ? `<span class="pole-badge">POLE POSITION</span>` : '<span style="font-size:0.75rem;color:var(--text-muted)">0 pts</span>'}
-            </div>
-          </div>
-        `).join('') : `
+          `;
+        }).join('') : `
           <div class="empty-state" style="border:0">
             <p>O grid de classificação não foi informado separadamente para esta etapa.</p>
           </div>
@@ -1410,6 +1548,11 @@ function renderLeagueModal() {
   const data = getActiveData();
   const champ = data.activeChampionship;
   const occupiedDrivers = new Map(data.participants.map((p) => [p.driverId, p]));
+  const adminUnlocked = isAdminUnlocked();
+  const profile = getUserProfile(data);
+  const defaultServerHint = isNativeAndroidRuntime()
+    ? PRODUCTION_API_URL
+    : (typeof window !== 'undefined' ? window.location.origin : PRODUCTION_API_URL);
 
   const body = document.getElementById('leagueModalBody');
   body.innerHTML = `
@@ -1419,7 +1562,25 @@ function renderLeagueModal() {
         <p style="margin:3px 0 8px">Desative o Modo Demo para cadastrar participantes e gerenciar o campeonato oficial no banco compartilhado.</p>
         <button type="button" class="btn btn-xs btn-secondary" data-action="disable-demo">Voltar ao Campeonato Oficial</button>
       </div>
-    ` : ''}
+    ` : `
+      <div class="organizer-status-card ${adminUnlocked ? 'unlocked' : ''}">
+        <div>
+          <span class="section-kicker" style="color:${adminUnlocked ? 'var(--emerald)' : 'var(--amber)'}">
+            ${adminUnlocked ? 'MODO ORGANIZADOR DESTRAVADO' : 'PROTEÇÃO POR PIN DE ORGANIZADOR'}
+          </span>
+          <div style="font-size:0.84rem;color:var(--text-secondary);margin-top:2px">
+            ${adminUnlocked
+              ? 'Ações administrativas da liga, calendário e correções oficiais estão liberadas neste dispositivo.'
+              : 'Alterar vagas de pilotos, editar o calendário ou sobrescrever resultados confirmados exige o PIN de organizador.'}
+          </div>
+        </div>
+        ${adminUnlocked ? `
+          <button type="button" class="btn btn-xs btn-outline" data-action="lock-organizer">🔒 Travar / Sair</button>
+        ` : `
+          <button type="button" class="btn btn-xs btn-primary" data-action="unlock-organizer">🔓 Destravar com PIN</button>
+        `}
+      </div>
+    `}
 
     <!-- Vínculo de Participantes Humanos aos 20 Pilotos de 2025 -->
     <div class="card">
@@ -1445,7 +1606,7 @@ function renderLeagueModal() {
               }).join('')}
             </select>
           </div>
-          <button type="submit" class="btn btn-primary">Vincular</button>
+          <button type="submit" class="btn btn-primary">${adminUnlocked ? 'Vincular' : '🔒 Vincular'}</button>
         </form>
       ` : ''}
 
@@ -1453,10 +1614,14 @@ function renderLeagueModal() {
         <div style="display:flex;flex-direction:column;gap:8px">
           ${data.participants.map((p) => {
             const d = p.driver || data.drivers.find((dr) => dr.id === p.driverId);
+            const isMe = profile.mode === 'participant' && profile.participant?.id === p.id;
             return `
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;background:var(--surface-2);border-radius:var(--radius-sm);border-left:3px solid ${escapeHtml(d?.teamColor || '#888')}">
                 <div>
-                  <strong style="font-size:0.9rem">👤 ${escapeHtml(p.name)}</strong>
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <strong style="font-size:0.9rem">👤 ${escapeHtml(p.name)}</strong>
+                    ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+                  </div>
                   <div style="font-size:0.78rem;color:var(--text-secondary)">
                     ${escapeHtml(d?.flag || '')} ${escapeHtml(d?.name || p.driverId)} · ${escapeHtml(d?.teamName || '')}
                   </div>
@@ -1507,7 +1672,7 @@ function renderLeagueModal() {
               <option value="FINISHED" ${champ?.status === 'FINISHED' ? 'selected' : ''}>Encerrado</option>
             </select>
           </div>
-          <button type="submit" class="btn btn-secondary">Salvar</button>
+          <button type="submit" class="btn btn-secondary">${adminUnlocked ? 'Salvar' : '🔒 Salvar'}</button>
         </form>
 
         <details>
@@ -1521,24 +1686,40 @@ function renderLeagueModal() {
               <label class="field-label" for="newChampSeasonInput">Temporada</label>
               <input id="newChampSeasonInput" name="season" type="number" min="2020" max="2035" value="2025" class="input-control" required>
             </div>
-            <button type="submit" class="btn btn-primary">Criar</button>
+            <button type="submit" class="btn btn-primary">${adminUnlocked ? 'Criar' : '🔒 Criar'}</button>
           </form>
         </details>
       </div>
     ` : ''}
 
-    <!-- Conexão em Tempo Real (Cloudflare Worker / Identificação Local) -->
+    <!-- Conexão em Tempo Real (Cloudflare Worker / Perfil Local) -->
     <div class="card">
       <span class="section-kicker">SINCRONIZAÇÃO CLOUDFLARE WORKERS + WEBSOCKET</span>
-      <h3 style="margin:2px 0 8px;font-size:1.02rem">Conexão e Identificação</h3>
+      <h3 style="margin:2px 0 8px;font-size:1.02rem">Perfil Local e Conexão</h3>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 11px;background:var(--surface-2);border-radius:var(--radius-sm);margin-bottom:12px">
+        <div style="font-size:0.83rem">
+          <span style="color:var(--text-muted)">Perfil selecionado:</span>
+          <strong>
+            ${profile.mode === 'participant' && profile.participant
+              ? `${escapeHtml(profile.participant.name)} (${escapeHtml(profile.driver?.name || profile.participant.driverId)})`
+              : profile.mode === 'visitor'
+                ? 'Visitante / Espectador'
+                : 'Ainda não definido'}
+          </strong>
+        </div>
+        <button type="button" class="btn btn-xs btn-secondary" data-action="open-profile-modal">Trocar Perfil</button>
+      </div>
+
       <form id="connectionConfigForm" class="form-row">
         <div class="field-group">
-          <label class="field-label" for="actorLabelInput">Seu apelido nos registros (preparação p/ autenticação futura)</label>
-          <input id="actorLabelInput" name="actorLabel" maxlength="40" value="${escapeHtml(getClientActorLabel())}" placeholder="Ex.: Lucas" class="input-control">
+          <label class="field-label" for="actorLabelInput">Apelido alternativo (usado apenas se estiver como Visitante)</label>
+          <input id="actorLabelInput" name="actorLabel" maxlength="40" value="${escapeHtml(getClientActorLabel())}" placeholder="Ex.: Visitante" class="input-control">
         </div>
         <div class="field-group">
-          <label class="field-label" for="serverUrlOverrideInput">URL do Servidor Cloudflare Worker (opcional na Web / necessário no APK)</label>
-          <input id="serverUrlOverrideInput" name="serverUrl" type="url" value="${escapeHtml(getServerBaseUrl())}" placeholder="https://f125-championship.seu-usuario.workers.dev" class="input-control">
+          <label class="field-label" for="serverUrlOverrideInput">
+            Sobrescrever URL do Worker (opcional · padrão atual: ${escapeHtml(defaultServerHint)})
+          </label>
+          <input id="serverUrlOverrideInput" name="serverUrl" type="url" value="${escapeHtml(getServerBaseUrlOverride())}" placeholder="${escapeHtml(defaultServerHint)}" class="input-control">
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px">
           <button type="submit" class="btn btn-sm btn-secondary">Salvar e Reconectar</button>
@@ -1546,6 +1727,258 @@ function renderLeagueModal() {
       </form>
     </div>
   `;
+}
+
+/* ==========================================================================
+   MODAL 3: SELEÇÃO DE PERFIL DO PARTICIPANTE (LOCALSTORAGE)
+   ========================================================================== */
+function renderProfileModal() {
+  const backdrop = document.getElementById('profileModalBackdrop');
+  if (!uiState.profileModalOpen) {
+    backdrop.classList.add('hidden');
+    return;
+  }
+  backdrop.classList.remove('hidden');
+
+  const data = getActiveData();
+  const participants = data.participants || [];
+  const currentProfile = getUserProfile(data);
+
+  const body = document.getElementById('profileModalBody');
+  body.innerHTML = `
+    <p style="margin:0 0 12px;font-size:0.84rem;color:var(--text-secondary)">
+      Escolha seu perfil de piloto na liga para destacar sua posição na classificação, priorizar suas estatísticas e identificar quem registrou novos resultados. Salvo apenas neste dispositivo.
+    </p>
+
+    <div class="profile-option-list">
+      ${participants.map((p) => {
+        const d = p.driver || data.drivers.find((dr) => dr.id === p.driverId);
+        const isActive = currentProfile.mode === 'participant' && currentProfile.participant?.id === p.id;
+        return `
+          <button
+            type="button"
+            class="profile-option-card ${isActive ? 'active' : ''}"
+            style="--team-color:${escapeHtml(d?.teamColor || '#00D2BE')}"
+            data-action="choose-profile-participant"
+            data-participant-id="${escapeHtml(p.id)}"
+          >
+            <div style="min-width:0">
+              <div style="font-weight:800;font-size:0.95rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <span>👤 ${escapeHtml(p.name)}</span>
+                ${isActive ? `<span class="me-badge">ATIVO</span>` : ''}
+              </div>
+              <div style="font-size:0.79rem;color:var(--text-secondary);margin-top:2px">
+                ${escapeHtml(d?.flag || '')} ${escapeHtml(d?.name || p.driverId)} · ${escapeHtml(d?.teamName || '')}
+              </div>
+            </div>
+            <span class="tabular" style="font-size:0.8rem;color:var(--text-muted);font-weight:700">
+              #${escapeHtml(d?.carNumber || '—')}
+            </span>
+          </button>
+        `;
+      }).join('')}
+
+      ${participants.length === 0 ? `
+        <div class="modal-alert-info" style="margin-top:0;margin-bottom:4px">
+          Nenhum participante humano cadastrado ainda neste campeonato. Você pode acessar como Visitante agora ou cadastrar participantes em <strong>Pilotos &amp; Liga</strong>.
+        </div>
+      ` : ''}
+
+      <button
+        type="button"
+        class="profile-option-card ${currentProfile.mode === 'visitor' ? 'active' : ''}"
+        style="--team-color:#7B8396"
+        data-action="choose-profile-visitor"
+      >
+        <div>
+          <div style="font-weight:800;font-size:0.95rem;display:flex;align-items:center;gap:6px">
+            <span>👁 Visitante / Espectador</span>
+            ${currentProfile.mode === 'visitor' ? `<span class="me-badge">ATIVO</span>` : ''}
+          </div>
+          <div style="font-size:0.79rem;color:var(--text-secondary);margin-top:2px">
+            Acompanhar classificação, calendário e telemetria sem vincular a um piloto.
+          </div>
+        </div>
+      </button>
+    </div>
+  `;
+}
+
+/* ==========================================================================
+   MODAL 4: PIN DE ORGANIZADOR (CUSTOMIZADO DARK — SEM window.prompt/alert)
+   ========================================================================== */
+function renderAdminPinModal() {
+  const backdrop = document.getElementById('adminPinModalBackdrop');
+  const modal = uiState.adminPinModal;
+  if (!modal.open) {
+    backdrop.classList.add('hidden');
+    return;
+  }
+  backdrop.classList.remove('hidden');
+
+  const body = document.getElementById('adminPinModalBody');
+  const existingInput = document.getElementById('adminPinInput');
+  const currentVal = existingInput ? existingInput.value : '';
+
+  body.innerHTML = `
+    <p style="margin:0 0 12px;font-size:0.85rem;color:var(--text-secondary)">
+      ${escapeHtml(modal.reason || 'Informe o PIN de organizador para liberar ações administrativas neste dispositivo.')}
+    </p>
+
+    <form id="adminPinForm">
+      <div class="field-group">
+        <label class="field-label" for="adminPinInput">PIN de Organizador</label>
+        <div class="pin-input-wrap">
+          <input
+            id="adminPinInput"
+            name="pin"
+            type="${modal.showPin ? 'text' : 'password'}"
+            inputmode="numeric"
+            autocomplete="off"
+            spellcheck="false"
+            maxlength="64"
+            placeholder="Digite o PIN..."
+            class="input-control pin-input"
+            value="${escapeHtml(currentVal)}"
+            ${modal.busy ? 'disabled' : ''}
+            required
+          >
+          <button
+            type="button"
+            class="btn btn-sm btn-secondary"
+            data-action="toggle-pin-visibility"
+            ${modal.busy ? 'disabled' : ''}
+          >
+            ${modal.showPin ? 'Ocultar' : 'Mostrar'}
+          </button>
+        </div>
+      </div>
+
+      ${modal.error ? `
+        <div class="modal-alert-error" role="alert">
+          ${escapeHtml(modal.error)}
+        </div>
+      ` : ''}
+
+      <div class="modal-actions-row">
+        <button type="button" class="btn btn-sm btn-ghost" data-action="cancel-admin-pin" ${modal.busy ? 'disabled' : ''}>
+          Cancelar
+        </button>
+        <button type="submit" class="btn btn-sm btn-primary" ${modal.busy ? 'disabled' : ''}>
+          ${modal.busy ? 'Validando PIN...' : 'Destravar Modo Organizador'}
+        </button>
+      </div>
+    </form>
+  `;
+
+  if (!modal.busy) {
+    requestAnimationFrame(() => {
+      const input = document.getElementById('adminPinInput');
+      if (input) input.focus();
+    });
+  }
+}
+
+function closeAdminPinModal(verified = false) {
+  const resolver = uiState.adminPinModal.resolve;
+  uiState.adminPinModal = {
+    open: false,
+    reason: '',
+    error: '',
+    busy: false,
+    showPin: false,
+    resolve: null
+  };
+  renderAdminPinModal();
+  if (typeof resolver === 'function') {
+    resolver(verified);
+  }
+}
+
+function requestAdminPin(reason = '', initialError = '') {
+  if (uiState.adminPinModal.open && typeof uiState.adminPinModal.resolve === 'function') {
+    uiState.adminPinModal.resolve(false);
+  }
+  return new Promise((resolve) => {
+    uiState.adminPinModal = {
+      open: true,
+      reason,
+      error: initialError,
+      busy: false,
+      showPin: false,
+      resolve
+    };
+    renderAdminPinModal();
+  });
+}
+
+async function ensureAdminAccess(reason = '', initialError = '') {
+  if (isAdminUnlocked()) return true;
+  return requestAdminPin(reason, initialError);
+}
+
+/* ==========================================================================
+   MODAL 5: CONFIRMAÇÃO CUSTOMIZADA (DARK — SEM window.confirm)
+   ========================================================================== */
+function renderConfirmModal() {
+  const backdrop = document.getElementById('confirmModalBackdrop');
+  const modal = uiState.confirmModal;
+  if (!modal.open) {
+    backdrop.classList.add('hidden');
+    return;
+  }
+  backdrop.classList.remove('hidden');
+
+  document.getElementById('confirmModalKicker').textContent = modal.kicker || 'CONFIRMAÇÃO';
+  document.getElementById('confirmModalTitle').textContent = modal.title || 'Confirmar ação';
+
+  const body = document.getElementById('confirmModalBody');
+  body.innerHTML = `
+    <p style="margin:0;font-size:0.88rem;color:var(--text-secondary)">
+      ${escapeHtml(modal.message)}
+    </p>
+    <div class="modal-actions-row">
+      <button type="button" class="btn btn-sm btn-ghost" data-action="confirm-modal-no">Cancelar</button>
+      <button type="button" class="btn btn-sm ${modal.danger ? 'btn-danger' : 'btn-primary'}" data-action="confirm-modal-yes">
+        ${escapeHtml(modal.confirmLabel || 'Confirmar')}
+      </button>
+    </div>
+  `;
+}
+
+function closeConfirmModal(accepted = false) {
+  const resolver = uiState.confirmModal.resolve;
+  uiState.confirmModal = {
+    open: false,
+    kicker: 'CONFIRMAÇÃO',
+    title: '',
+    message: '',
+    confirmLabel: 'Confirmar',
+    danger: true,
+    resolve: null
+  };
+  renderConfirmModal();
+  if (typeof resolver === 'function') {
+    resolver(accepted);
+  }
+}
+
+function openConfirmModal({ kicker = 'CONFIRMAÇÃO', title, message, confirmLabel = 'Confirmar', danger = true }) {
+  if (uiState.confirmModal.open && typeof uiState.confirmModal.resolve === 'function') {
+    uiState.confirmModal.resolve(false);
+  }
+  return new Promise((resolve) => {
+    uiState.confirmModal = {
+      open: true,
+      kicker,
+      title,
+      message,
+      confirmLabel,
+      danger,
+      resolve
+    };
+    renderConfirmModal();
+  });
 }
 
 function renderActiveTab() {
@@ -1570,6 +2003,9 @@ function renderActiveTab() {
 
   renderRoundDetailModal();
   renderLeagueModal();
+  renderProfileModal();
+  renderAdminPinModal();
+  renderConfirmModal();
 }
 
 function switchTab(tabName) {
@@ -1744,19 +2180,56 @@ async function runGeminiVisionAnalysis() {
   }
 }
 
-async function executeBackendMutation(type, data, successMsg) {
+async function executeBackendMutation(
+  type,
+  data,
+  successMsg,
+  { requiresAdmin = false, adminReason = '' } = {}
+) {
   if (uiState.demoMode) {
     showToast('Desative o Modo Demo para gravar alterações no campeonato oficial.');
     return false;
   }
+
+  if (requiresAdmin && !isAdminUnlocked()) {
+    const unlocked = await ensureAdminAccess(
+      adminReason || 'Informe o PIN de organizador para executar esta ação.'
+    );
+    if (!unlocked) return false;
+  }
+
   try {
-    await client.sendCommand(type, data);
+    await client.sendCommand(type, data, { requiresAdmin });
     if (successMsg) showToast(successMsg);
     return true;
   } catch (err) {
+    if (err?.code === 'ADMIN_PIN_REQUIRED' || err?.code === 'ADMIN_PIN_INVALID') {
+      clearStoredAdminPin();
+      renderHeader();
+      const reUnlocked = await requestAdminPin(
+        adminReason || 'Informe o PIN de organizador para confirmar esta ação.',
+        err.code === 'ADMIN_PIN_INVALID' ? err.message : ''
+      );
+      if (!reUnlocked) return false;
+      try {
+        await client.sendCommand(type, data, { requiresAdmin: true });
+        if (successMsg) showToast(successMsg);
+        return true;
+      } catch (retryErr) {
+        showToast(retryErr.message || 'Erro ao salvar alteração.');
+        return false;
+      }
+    }
     showToast(err.message || 'Erro ao salvar alteração.');
     return false;
   }
+}
+
+function lockOrganizerMode() {
+  clearStoredAdminPin();
+  uiState.calendarEditMode = false;
+  renderActiveTab();
+  showToast('Modo Organizador travado neste dispositivo.');
 }
 
 function wireEvents() {
@@ -1768,6 +2241,15 @@ function wireEvents() {
   });
 
   // Botões fixos do cabeçalho e modais
+  document.getElementById('openProfileModalBtn').addEventListener('click', () => {
+    uiState.profileModalOpen = true;
+    renderProfileModal();
+  });
+
+  document.getElementById('organizerStatusBtn').addEventListener('click', () => {
+    lockOrganizerMode();
+  });
+
   document.getElementById('toggleDemoBtn').addEventListener('click', () => {
     uiState.demoMode = !uiState.demoMode;
     uiState.selectedParticipantId = null;
@@ -1807,8 +2289,55 @@ function wireEvents() {
     renderRoundDetailModal();
   });
 
+  document.getElementById('closeProfileModalBtn').addEventListener('click', () => {
+    uiState.profileModalOpen = false;
+    renderProfileModal();
+  });
+
+  document.getElementById('closeAdminPinModalBtn').addEventListener('click', () => {
+    if (!uiState.adminPinModal.busy) {
+      closeAdminPinModal(false);
+    }
+  });
+
+  document.getElementById('closeConfirmModalBtn').addEventListener('click', () => {
+    closeConfirmModal(false);
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      if (uiState.confirmModal.open) {
+        closeConfirmModal(false);
+      } else if (uiState.adminPinModal.open && !uiState.adminPinModal.busy) {
+        closeAdminPinModal(false);
+      } else if (uiState.profileModalOpen) {
+        uiState.profileModalOpen = false;
+        renderProfileModal();
+      } else if (uiState.roundDetailModalId) {
+        uiState.roundDetailModalId = null;
+        renderRoundDetailModal();
+      } else if (uiState.leagueModalOpen) {
+        uiState.leagueModalOpen = false;
+        renderLeagueModal();
+      }
+    }
+  });
+
   // Delegação central de cliques
   document.addEventListener('click', async (event) => {
+    if (event.target.id === 'confirmModalBackdrop') {
+      closeConfirmModal(false);
+      return;
+    }
+    if (event.target.id === 'adminPinModalBackdrop') {
+      if (!uiState.adminPinModal.busy) closeAdminPinModal(false);
+      return;
+    }
+    if (event.target.id === 'profileModalBackdrop') {
+      uiState.profileModalOpen = false;
+      renderProfileModal();
+      return;
+    }
     if (event.target.id === 'leagueModalBackdrop') {
       uiState.leagueModalOpen = false;
       renderLeagueModal();
@@ -1830,6 +2359,59 @@ function wireEvents() {
     const action = actionEl.dataset.action;
 
     switch (action) {
+      case 'open-profile-modal':
+        uiState.profileModalOpen = true;
+        renderProfileModal();
+        break;
+
+      case 'choose-profile-participant': {
+        const data = getActiveData();
+        const participant = (data.participants || []).find((p) => p.id === actionEl.dataset.participantId);
+        if (participant) {
+          saveUserProfileParticipant(participant);
+          uiState.selectedParticipantId = participant.id;
+          uiState.profileModalOpen = false;
+          renderActiveTab();
+          showToast(`Perfil selecionado: ${participant.name}.`);
+        }
+        break;
+      }
+
+      case 'choose-profile-visitor':
+        saveUserProfileVisitor();
+        uiState.profileModalOpen = false;
+        renderActiveTab();
+        showToast('Modo Visitante / Espectador ativado neste dispositivo.');
+        break;
+
+      case 'unlock-organizer':
+        await ensureAdminAccess('Digite o PIN de organizador para destravar as ações administrativas neste dispositivo.');
+        renderActiveTab();
+        break;
+
+      case 'lock-organizer':
+        lockOrganizerMode();
+        break;
+
+      case 'toggle-pin-visibility':
+        uiState.adminPinModal.showPin = !uiState.adminPinModal.showPin;
+        renderAdminPinModal();
+        break;
+
+      case 'cancel-admin-pin':
+        if (!uiState.adminPinModal.busy) {
+          closeAdminPinModal(false);
+        }
+        break;
+
+      case 'confirm-modal-yes':
+        closeConfirmModal(true);
+        break;
+
+      case 'confirm-modal-no':
+        closeConfirmModal(false);
+        break;
+
       case 'set-standings-filter':
         uiState.standingsFilter = actionEl.dataset.filter;
         renderHomeView();
@@ -1884,10 +2466,45 @@ function wireEvents() {
         switchTab('submit');
         break;
 
-      case 'toggle-calendar-edit':
+      case 'delete-round-result': {
+        const data = getActiveData();
+        const roundId = actionEl.dataset.roundId;
+        const round = data.rounds.find((r) => r.id === roundId);
+        const confirmed = await openConfirmModal({
+          kicker: 'AÇÃO DO ORGANIZADOR',
+          title: 'Excluir resultado oficial?',
+          message: `O resultado da Etapa ${round?.roundNumber || ''} (${round?.circuit?.grandPrix || 'Etapa'}) será removido e a classificação será recalculada imediatamente.`,
+          confirmLabel: 'Excluir Resultado',
+          danger: true
+        });
+        if (!confirmed) break;
+        const deleted = await executeBackendMutation(
+          'delete-round-result',
+          { championshipId: data.activeChampionship?.id, roundId },
+          'Resultado oficial removido da etapa.',
+          {
+            requiresAdmin: true,
+            adminReason: 'Excluir um resultado oficial já registrado exige o PIN de organizador.'
+          }
+        );
+        if (deleted) {
+          uiState.roundDetailModalId = null;
+          renderActiveTab();
+        }
+        break;
+      }
+
+      case 'toggle-calendar-edit': {
+        if (!uiState.calendarEditMode) {
+          const allowed = await ensureAdminAccess(
+            'Editar, adicionar ou reordenar etapas do calendário exige o PIN de organizador.'
+          );
+          if (!allowed) break;
+        }
         uiState.calendarEditMode = !uiState.calendarEditMode;
         renderCalendarView();
         break;
+      }
 
       case 'move-round': {
         const data = getActiveData();
@@ -1901,7 +2518,11 @@ function wireEvents() {
           await executeBackendMutation(
             'reorder-rounds',
             { championshipId: data.activeChampionship?.id, orderedRoundIds: ids },
-            'Ordem do calendário atualizada.'
+            'Ordem do calendário atualizada.',
+            {
+              requiresAdmin: true,
+              adminReason: 'Reordenar etapas do calendário exige o PIN de organizador.'
+            }
           );
         }
         break;
@@ -1909,10 +2530,24 @@ function wireEvents() {
 
       case 'remove-round': {
         const data = getActiveData();
+        const roundId = actionEl.dataset.roundId;
+        const round = data.rounds.find((r) => r.id === roundId);
+        const confirmed = await openConfirmModal({
+          kicker: 'CALENDÁRIO',
+          title: 'Remover etapa do calendário?',
+          message: `Deseja remover a Etapa ${round?.roundNumber || ''} (${round?.circuit?.grandPrix || 'Pista'}) do calendário?`,
+          confirmLabel: 'Remover Etapa',
+          danger: true
+        });
+        if (!confirmed) break;
         await executeBackendMutation(
           'remove-round',
-          { championshipId: data.activeChampionship?.id, roundId: actionEl.dataset.roundId },
-          'Etapa removida do calendário.'
+          { championshipId: data.activeChampionship?.id, roundId },
+          'Etapa removida do calendário.',
+          {
+            requiresAdmin: true,
+            adminReason: 'Excluir etapas do calendário exige o PIN de organizador.'
+          }
         );
         break;
       }
@@ -1978,10 +2613,24 @@ function wireEvents() {
 
       case 'remove-participant': {
         const data = getActiveData();
+        const participantId = actionEl.dataset.participantId;
+        const participant = data.participants.find((p) => p.id === participantId);
+        const confirmed = await openConfirmModal({
+          kicker: 'PARTICIPANTES HUMANOS',
+          title: 'Liberar vaga do piloto?',
+          message: `Deseja desvincular ${participant?.name || 'este participante'} do piloto atual?`,
+          confirmLabel: 'Liberar Vaga',
+          danger: true
+        });
+        if (!confirmed) break;
         await executeBackendMutation(
           'remove-participant',
-          { championshipId: data.activeChampionship?.id, participantId: actionEl.dataset.participantId },
-          'Vaga de piloto liberada.'
+          { championshipId: data.activeChampionship?.id, participantId },
+          'Vaga de piloto liberada.',
+          {
+            requiresAdmin: true,
+            adminReason: 'Gerenciar vagas de participantes humanos exige o PIN de organizador.'
+          }
         );
         break;
       }
@@ -2027,25 +2676,35 @@ function wireEvents() {
     }
 
     if (target.id === 'switchChampionshipSelect') {
-      await executeBackendMutation(
+      const changed = await executeBackendMutation(
         'select-championship',
         { championshipId: target.value },
-        'Campeonato ativo alterado.'
+        'Campeonato ativo alterado.',
+        {
+          requiresAdmin: true,
+          adminReason: 'Alternar o campeonato ativo exige o PIN de organizador.'
+        }
       );
+      if (!changed) renderLeagueModal();
       return;
     }
 
     if (target.dataset.action === 'change-round-date') {
       const data = getActiveData();
-      await executeBackendMutation(
+      const updated = await executeBackendMutation(
         'update-round',
         {
           championshipId: data.activeChampionship?.id,
           roundId: target.dataset.roundId,
           raceDate: target.value || null
         },
-        'Data da etapa atualizada.'
+        'Data da etapa atualizada.',
+        {
+          requiresAdmin: true,
+          adminReason: 'Editar etapas do calendário exige o PIN de organizador.'
+        }
       );
+      if (!updated) renderCalendarView();
       return;
     }
 
@@ -2085,20 +2744,54 @@ function wireEvents() {
   document.addEventListener('submit', async (event) => {
     const form = event.target;
 
+    if (form.id === 'adminPinForm') {
+      event.preventDefault();
+      if (uiState.adminPinModal.busy) return;
+      const fd = new FormData(form);
+      const pin = String(fd.get('pin') || '').trim();
+      if (!pin) {
+        uiState.adminPinModal.error = 'Informe o PIN de organizador.';
+        renderAdminPinModal();
+        return;
+      }
+
+      uiState.adminPinModal.busy = true;
+      uiState.adminPinModal.error = '';
+      renderAdminPinModal();
+
+      try {
+        await client.verifyAdminPin(pin);
+        setStoredAdminPin(pin);
+        closeAdminPinModal(true);
+        renderActiveTab();
+        showToast('Modo Organizador destravado neste dispositivo.');
+      } catch (err) {
+        uiState.adminPinModal.busy = false;
+        uiState.adminPinModal.error =
+          err?.message || 'Não foi possível validar o PIN de organizador.';
+        renderAdminPinModal();
+      }
+      return;
+    }
+
     if (form.id === 'addRoundForm') {
       event.preventDefault();
       const data = getActiveData();
       const fd = new FormData(form);
-      await executeBackendMutation(
+      const added = await executeBackendMutation(
         'add-round',
         {
           championshipId: data.activeChampionship?.id,
           circuitId: fd.get('circuitId'),
           raceDate: fd.get('raceDate') || null
         },
-        'Etapa adicionada ao calendário.'
+        'Etapa adicionada ao calendário.',
+        {
+          requiresAdmin: true,
+          adminReason: 'Criar etapas no calendário exige o PIN de organizador.'
+        }
       );
-      form.reset();
+      if (added) form.reset();
       return;
     }
 
@@ -2106,16 +2799,20 @@ function wireEvents() {
       event.preventDefault();
       const data = getActiveData();
       const fd = new FormData(form);
-      await executeBackendMutation(
+      const saved = await executeBackendMutation(
         'upsert-participant',
         {
           championshipId: data.activeChampionship?.id,
           name: fd.get('name'),
           driverId: fd.get('driverId')
         },
-        'Participante vinculado ao piloto!'
+        'Participante vinculado ao piloto!',
+        {
+          requiresAdmin: true,
+          adminReason: 'Gerenciar vagas de pilotos humanos exige o PIN de organizador.'
+        }
       );
-      form.reset();
+      if (saved) form.reset();
       return;
     }
 
@@ -2131,7 +2828,11 @@ function wireEvents() {
           season: data.activeChampionship?.season || 2025,
           status: fd.get('status')
         },
-        'Dados do campeonato atualizados.'
+        'Dados do campeonato atualizados.',
+        {
+          requiresAdmin: true,
+          adminReason: 'Alterar configurações do campeonato exige o PIN de organizador.'
+        }
       );
       return;
     }
@@ -2139,15 +2840,19 @@ function wireEvents() {
     if (form.id === 'createChampionshipForm') {
       event.preventDefault();
       const fd = new FormData(form);
-      await executeBackendMutation(
+      const created = await executeBackendMutation(
         'create-championship',
         {
           name: fd.get('name'),
           season: Number(fd.get('season') || 2025)
         },
-        'Novo campeonato criado!'
+        'Novo campeonato criado!',
+        {
+          requiresAdmin: true,
+          adminReason: 'Criar um novo campeonato exige o PIN de organizador.'
+        }
       );
-      form.reset();
+      if (created) form.reset();
       return;
     }
 
@@ -2159,6 +2864,7 @@ function wireEvents() {
         setServerBaseUrlOverride(fd.get('serverUrl'));
         await client.connect();
         showToast('Configurações de conexão atualizadas.');
+        renderLeagueModal();
       } catch (err) {
         showToast(err.message || 'Endereço de servidor inválido.');
       }
@@ -2168,6 +2874,9 @@ function wireEvents() {
     if (form.id === 'manualResultForm') {
       event.preventDefault();
       const data = getActiveData();
+      const targetRound = data.rounds.find((r) => r.id === uiState.submitRoundId) || null;
+      const overwritingConfirmed = isOverwritingConfirmedSession(targetRound, uiState.manualSessionMode);
+
       const positionsPayload = uiState.manualRows.map((r, idx) => ({
         driverId: r.driverId,
         qualifyingPosition:
@@ -2185,11 +2894,16 @@ function wireEvents() {
           championshipId: data.activeChampionship?.id,
           roundId: uiState.submitRoundId,
           sessionMode: uiState.manualSessionMode,
+          submittedBy: getEffectiveActorName(data.participants, data.drivers),
           positions: positionsPayload
         },
         uiState.manualSessionMode === 'QUALIFYING_ONLY'
           ? 'Grid de largada confirmado e sincronizado!'
-          : 'Resultado oficial confirmado! Classificação e estatísticas recalculadas em tempo real.'
+          : 'Resultado oficial confirmado! Classificação e estatísticas recalculadas em tempo real.',
+        {
+          requiresAdmin: overwritingConfirmed,
+          adminReason: 'Esta etapa já possui resultado confirmado. Sobrescrever resultados oficiais exige o PIN de organizador.'
+        }
       );
 
       if (saved) {
@@ -2202,9 +2916,22 @@ function wireEvents() {
   });
 }
 
-// Ponte nativa para o botão Voltar do Android (Capacitor MainActivity), seguindo padrão do Panelinha
+// Ponte nativa para o botão Voltar do Android (Capacitor MainActivity)
 window.F125Navigation = {
   back() {
+    if (uiState.confirmModal.open) {
+      closeConfirmModal(false);
+      return true;
+    }
+    if (uiState.adminPinModal.open) {
+      if (!uiState.adminPinModal.busy) closeAdminPinModal(false);
+      return true;
+    }
+    if (uiState.profileModalOpen) {
+      uiState.profileModalOpen = false;
+      renderProfileModal();
+      return true;
+    }
     if (uiState.roundDetailModalId) {
       uiState.roundDetailModalId = null;
       renderRoundDetailModal();
@@ -2223,9 +2950,24 @@ window.F125Navigation = {
   }
 };
 
-client.subscribe(({ event }) => {
+client.subscribe(({ state, event }) => {
   if (event?.type === 'round-result-saved') {
     syncManualRowsWithRound(true);
+  }
+  if (
+    !uiState.demoMode &&
+    !uiState.profileAutoPrompted &&
+    state &&
+    Array.isArray(state.participants) &&
+    state.participants.length > 0 &&
+    !uiState.leagueModalOpen &&
+    !uiState.adminPinModal.open
+  ) {
+    const profile = resolveActiveUserProfile(state.participants, state.drivers || []);
+    if (profile.mode === 'unset') {
+      uiState.profileAutoPrompted = true;
+      uiState.profileModalOpen = true;
+    }
   }
   renderActiveTab();
 });

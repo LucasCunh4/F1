@@ -1,7 +1,4 @@
-"""Aloca versionCode monotônico acima de todas as Releases publicadas no GitHub.
-
-Segue a metodologia do Panelinha, totalmente isolado para o repositório F1.
-"""
+"""Aloca versionCode monotônico acima de todas as Releases publicadas no GitHub para o F1 25 Campeonato."""
 import json
 import os
 import re

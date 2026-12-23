@@ -4,7 +4,9 @@ import {
   AppError,
   requireValue,
   isPlainObject,
-  formatError
+  formatError,
+  getConfiguredAdminPin,
+  verifyAdminPin
 } from './protocol.mjs';
 import {
   DEFAULT_GEMINI_MODEL,
@@ -64,7 +66,7 @@ function applyCors(response, origin) {
   headers.set('Vary', 'Origin');
   if (origin) {
     headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Pin');
     headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   }
   return new Response(response.body, {
@@ -112,7 +114,27 @@ export default {
             storage: 'durable-object-sqlite',
             geminiVisionPhase: 'active',
             geminiConfigured: Boolean(String(env.GEMINI_API_KEY || '').trim()),
-            geminiModel: String(env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL
+            geminiModel: String(env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL,
+            adminPinConfigured: Boolean(getConfiguredAdminPin(env))
+          }),
+          origin
+        );
+      }
+
+      if (url.pathname === '/v1/admin/verify' && request.method === 'POST') {
+        let pin = request.headers.get('X-Admin-Pin') || '';
+        if (!pin && request.headers.get('Content-Type')?.toLowerCase().includes('application/json')) {
+          const body = await readJsonBody(request);
+          if (typeof body.pin === 'string') {
+            pin = body.pin;
+          }
+        }
+        verifyAdminPin(env, pin);
+        return applyCors(
+          Response.json({
+            v: PROTOCOL_VERSION,
+            ok: true,
+            admin: true
           }),
           origin
         );
@@ -132,11 +154,13 @@ export default {
 
       if (url.pathname === '/v1/command' && request.method === 'POST') {
         const body = await readJsonBody(request);
+        const adminPin = request.headers.get('X-Admin-Pin') || '';
         const result = await hub.handleHttpAction({
           id: body.id || crypto.randomUUID(),
           type: body.type,
           expectedVersion: Number.isSafeInteger(body.expectedVersion) ? body.expectedVersion : null,
-          actorName: typeof body.actorName === 'string' ? body.actorName.slice(0, 40) : null,
+          actorName: typeof body.actorName === 'string' ? body.actorName.slice(0, 60) : null,
+          adminPin,
           data: body.data || {}
         });
         return applyCors(Response.json({ v: PROTOCOL_VERSION, ...result }), origin);

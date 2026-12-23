@@ -1,13 +1,15 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   PROTOCOL_VERSION,
+  ADMIN_PROTECTED_COMMANDS,
   AppError,
   requireValue,
   isPlainObject,
   validateRequestId,
   sanitizeText,
   parseWsEnvelope,
-  formatError
+  formatError,
+  verifyAdminPin
 } from './protocol.mjs';
 import { initializeDatabase, DEFAULT_CHAMPIONSHIP_ID } from './schema.mjs';
 import {
@@ -168,7 +170,7 @@ export class ChampionshipHub extends DurableObject {
     ).toArray();
 
     const rawResults = this.sql.exec(
-      `SELECT id, championship_id, round_id, date, processing_status
+      `SELECT id, championship_id, round_id, date, processing_status, submitted_by
        FROM RaceResults
        WHERE championship_id = ?`,
       champId
@@ -234,6 +236,7 @@ export class ChampionshipHub extends DurableObject {
         roundId: res.round_id,
         date: res.date,
         processingStatus: res.processing_status,
+        submittedBy: res.submitted_by || null,
         poleDriver: poleEntry,
         winnerDriver: winnerEntry,
         fastestLapDriver: fastestLapEntry,
@@ -315,6 +318,7 @@ export class ChampionshipHub extends DurableObject {
       version: this.getVersion(),
       serverNow: Date.now(),
       connectedClients: activeSockets,
+      adminPinConfigured: Boolean(String(this.env?.ADMIN_PIN ?? '').trim()),
       championships,
       activeChampionship,
       teams,
@@ -327,7 +331,7 @@ export class ChampionshipHub extends DurableObject {
     };
   }
 
-  executeCommand({ id, type, data = {}, expectedVersion = null, actorName = null }) {
+  executeCommand({ id, type, data = {}, expectedVersion = null, actorName = null, adminPin = null }) {
     validateRequestId(id);
     requireValue(isPlainObject(data), 'BAD_PAYLOAD');
 
@@ -338,6 +342,10 @@ export class ChampionshipHub extends DurableObject {
         event: null,
         state: this.buildSnapshot(typeof data.championshipId === 'string' ? data.championshipId : null)
       };
+    }
+
+    if (ADMIN_PROTECTED_COMMANDS.has(type)) {
+      verifyAdminPin(this.env, adminPin);
     }
 
     const fingerprint = JSON.stringify([type, data]);
@@ -601,6 +609,24 @@ export class ChampionshipHub extends DurableObject {
 
           const sessionMode = String(data.sessionMode || 'FULL').toUpperCase();
           requireValue(['FULL', 'QUALIFYING_ONLY'].includes(sessionMode), 'BAD_PAYLOAD');
+
+          const existingResult = this.sql.exec(
+            'SELECT id, processing_status FROM RaceResults WHERE championship_id = ? AND round_id = ?',
+            champId,
+            roundId
+          ).toArray()[0];
+
+          const isOverwritingConfirmed = Boolean(
+            existingResult &&
+            (
+              existingResult.processing_status === 'CONFIRMED' ||
+              (existingResult.processing_status === 'QUALIFYING_RECORDED' && sessionMode === 'QUALIFYING_ONLY')
+            )
+          );
+          if (isOverwritingConfirmed) {
+            verifyAdminPin(this.env, adminPin);
+          }
+
           requireValue(Array.isArray(data.positions) && data.positions.length === GRID_SIZE, 'BAD_PAYLOAD', 400, `Informe os ${GRID_SIZE} pilotos do grid.`);
 
           const validDrivers = new Set(
@@ -665,17 +691,16 @@ export class ChampionshipHub extends DurableObject {
             };
           });
 
-          const existingResult = this.sql.exec(
-            'SELECT id FROM RaceResults WHERE championship_id = ? AND round_id = ?',
-            champId,
-            roundId
-          ).toArray()[0];
-
           const resultId = existingResult?.id || `res-${crypto.randomUUID().slice(0, 12)}`;
           const resultDate = data.date
             ? sanitizeText(String(data.date), 32)
             : new Date(now).toISOString().slice(0, 10);
           const processingStatus = sessionMode === 'QUALIFYING_ONLY' ? 'QUALIFYING_RECORDED' : 'CONFIRMED';
+          const rawSubmitter =
+            typeof data.submittedBy === 'string' && data.submittedBy.trim()
+              ? data.submittedBy
+              : (typeof actorName === 'string' ? actorName : '');
+          const submittedBy = rawSubmitter ? sanitizeText(rawSubmitter, 60, true) || null : null;
 
           // Preserva qualifying_position anterior caso o usuário salve apenas a corrida sem reenviar qualifying
           const priorQualifying = new Map();
@@ -691,20 +716,22 @@ export class ChampionshipHub extends DurableObject {
             }
             this.sql.exec('DELETE FROM RacePositions WHERE race_result_id = ?', resultId);
             this.sql.exec(
-              'UPDATE RaceResults SET date = ?, processing_status = ? WHERE id = ?',
+              'UPDATE RaceResults SET date = ?, processing_status = ?, submitted_by = ? WHERE id = ?',
               resultDate,
               processingStatus,
+              submittedBy,
               resultId
             );
           } else {
             this.sql.exec(
-              `INSERT INTO RaceResults (id, championship_id, round_id, date, processing_status)
-               VALUES (?, ?, ?, ?, ?)`,
+              `INSERT INTO RaceResults (id, championship_id, round_id, date, processing_status, submitted_by)
+               VALUES (?, ?, ?, ?, ?, ?)`,
               resultId,
               champId,
               roundId,
               resultDate,
-              processingStatus
+              processingStatus,
+              submittedBy
             );
           }
 
@@ -747,7 +774,8 @@ export class ChampionshipHub extends DurableObject {
             roundId,
             resultId,
             processingStatus,
-            actorName
+            submittedBy,
+            actorName: submittedBy || actorName
           };
           break;
         }

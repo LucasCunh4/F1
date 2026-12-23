@@ -1,4 +1,4 @@
-// Camada de compatibilidade para Android System WebView (Capacitor), seguindo padrão do Panelinha.
+// Camada de compatibilidade para Android System WebView (Capacitor) do F1 25 Campeonato.
 import 'core-js/actual/string/replace-all';
 import '@capacitor/core';
 

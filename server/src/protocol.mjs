@@ -22,9 +22,56 @@ export const ERROR_MESSAGES = Object.freeze({
   VISION_AUTH_ERROR: 'Falha de autenticação com a API Gemini. Verifique a chave GEMINI_API_KEY no Cloudflare.',
   VISION_UNREADABLE: 'Não foi possível extrair posições válidas das imagens enviadas. Tente uma foto mais nítida.',
   VISION_UPSTREAM_ERROR: 'Serviço de leitura por IA temporariamente indisponível. Tente novamente ou preencha manualmente.',
+  ADMIN_PIN_NOT_CONFIGURED: 'O PIN de organizador (ADMIN_PIN) ainda não está configurado no servidor Cloudflare Workers. Configure a variável secreta para liberar ações administrativas.',
+  ADMIN_PIN_REQUIRED: 'Ação restrita ao organizador. Informe o PIN de organizador para continuar.',
+  ADMIN_PIN_INVALID: 'PIN de organizador inválido. Verifique o código informado e tente novamente.',
   RATE_LIMIT: 'Muitas operações seguidas. Aguarde alguns instantes.',
   INTERNAL_ERROR: 'Não foi possível concluir a operação no servidor.'
 });
+
+export const ADMIN_PROTECTED_COMMANDS = new Set([
+  'create-championship',
+  'select-championship',
+  'update-championship',
+  'upsert-participant',
+  'remove-participant',
+  'add-round',
+  'update-round',
+  'reorder-rounds',
+  'remove-round',
+  'delete-round-result'
+]);
+
+function constantTimeEqual(a, b) {
+  const enc = new TextEncoder();
+  const bufA = enc.encode(a);
+  const bufB = enc.encode(b);
+  const maxLen = Math.max(bufA.length, bufB.length);
+  let diff = bufA.length ^ bufB.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (bufA[i] ?? 0) ^ (bufB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+export function getConfiguredAdminPin(env) {
+  return String(env?.ADMIN_PIN ?? '').trim();
+}
+
+export function verifyAdminPin(env, providedPin) {
+  const configured = getConfiguredAdminPin(env);
+  if (!configured) {
+    throw new AppError('ADMIN_PIN_NOT_CONFIGURED', null, 503);
+  }
+  const provided = String(providedPin ?? '').trim();
+  if (!provided) {
+    throw new AppError('ADMIN_PIN_REQUIRED', null, 401);
+  }
+  if (!constantTimeEqual(configured, provided)) {
+    throw new AppError('ADMIN_PIN_INVALID', null, 403);
+  }
+  return true;
+}
 
 export class AppError extends Error {
   constructor(code = 'BAD_PAYLOAD', customMessage = null, status = 400, details = null) {
@@ -83,7 +130,7 @@ export function parseWsEnvelope(raw) {
     id: parsed.id,
     type: parsed.type,
     expectedVersion: Number.isSafeInteger(parsed.expectedVersion) ? parsed.expectedVersion : null,
-    actorName: typeof parsed.actorName === 'string' ? parsed.actorName.slice(0, 40) : null,
+    actorName: typeof parsed.actorName === 'string' ? parsed.actorName.slice(0, 60) : null,
     data: parsed.data || {}
   };
 }

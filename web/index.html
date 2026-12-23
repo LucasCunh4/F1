@@ -42,6 +42,15 @@
       </div>
 
       <div class="header-actions">
+        <button id="organizerStatusBtn" type="button" class="organizer-pill hidden" title="Modo Organizador destravado — clique para travar">
+          <span class="organizer-dot"></span>
+          <span>Organizador</span>
+          <span class="organizer-lock-label">Travar</span>
+        </button>
+        <button id="openProfileModalBtn" type="button" class="btn btn-sm btn-profile" title="Selecionar ou trocar seu perfil de participante">
+          <span id="headerProfileDot" class="profile-dot hidden"></span>
+          <span id="headerProfileLabel">Perfil</span>
+        </button>
         <button id="toggleDemoBtn" type="button" class="btn btn-sm btn-ghost" title="Alternar pré-visualização com dados demonstrativos isolados">
           <span id="toggleDemoLabel">Modo Demo</span>
         </button>
@@ -125,6 +134,48 @@
           <button id="closeRoundModalBtn" type="button" class="icon-close-btn" aria-label="Fechar detalhes da etapa">✕</button>
         </div>
         <div id="roundModalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Modal de Seleção de Perfil do Participante -->
+    <div id="profileModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+      <div class="modal-sheet modal-sheet-compact">
+        <div class="modal-header">
+          <div>
+            <span class="section-kicker">PERFIL NO DISPOSITIVO</span>
+            <h2 id="profileModalTitle" class="modal-title">Quem é você na liga?</h2>
+          </div>
+          <button id="closeProfileModalBtn" type="button" class="icon-close-btn" aria-label="Fechar seleção de perfil">✕</button>
+        </div>
+        <div id="profileModalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Modal Customizado de PIN de Organizador (sem window.prompt/alert) -->
+    <div id="adminPinModalBackdrop" class="modal-backdrop modal-backdrop-top hidden" role="dialog" aria-modal="true" aria-labelledby="adminPinModalTitle">
+      <div class="modal-sheet modal-sheet-compact">
+        <div class="modal-header">
+          <div>
+            <span class="section-kicker">ACESSO RESTRITO</span>
+            <h2 id="adminPinModalTitle" class="modal-title">PIN de Organizador</h2>
+          </div>
+          <button id="closeAdminPinModalBtn" type="button" class="icon-close-btn" aria-label="Cancelar PIN de organizador">✕</button>
+        </div>
+        <div id="adminPinModalBody" class="modal-body"></div>
+      </div>
+    </div>
+
+    <!-- Modal Customizado de Confirmação (sem window.confirm) -->
+    <div id="confirmModalBackdrop" class="modal-backdrop modal-backdrop-top hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+      <div class="modal-sheet modal-sheet-compact">
+        <div class="modal-header">
+          <div>
+            <span id="confirmModalKicker" class="section-kicker">CONFIRMAÇÃO</span>
+            <h2 id="confirmModalTitle" class="modal-title">Confirmar ação</h2>
+          </div>
+          <button id="closeConfirmModalBtn" type="button" class="icon-close-btn" aria-label="Fechar confirmação">✕</button>
+        </div>
+        <div id="confirmModalBody" class="modal-body"></div>
       </div>
     </div>
 

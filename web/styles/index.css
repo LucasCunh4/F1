@@ -1686,3 +1686,248 @@ button:disabled {
     display: block;
   }
 }
+
+/* ==========================================================================
+   ETAPA 3 — PERFIL DO PARTICIPANTE, DESTAQUE "VOCÊ" E MODO ORGANIZADOR
+   ========================================================================== */
+.top-header {
+  flex-wrap: wrap;
+}
+
+.header-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.btn-profile {
+  background: var(--surface-2);
+  border-color: var(--line-strong);
+  color: var(--text-primary);
+  max-width: 170px;
+}
+
+.btn-profile:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.btn-profile #headerProfileLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--profile-color, var(--teal-fl));
+  flex-shrink: 0;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.12);
+}
+
+.organizer-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(25, 195, 125, 0.42);
+  background: rgba(25, 195, 125, 0.14);
+  color: #A7F3D0;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.organizer-pill:hover {
+  background: rgba(25, 195, 125, 0.22);
+  border-color: rgba(25, 195, 125, 0.62);
+}
+
+.organizer-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--emerald);
+}
+
+.organizer-lock-label {
+  padding-left: 6px;
+  border-left: 1px solid rgba(167, 243, 208, 0.28);
+  color: var(--text-primary);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* Destaque visual do piloto escolhido pelo usuário ("VOCÊ") */
+.me-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  background: rgba(0, 210, 190, 0.18);
+  border: 1px solid rgba(0, 210, 190, 0.48);
+  color: #99F6E4;
+  text-transform: uppercase;
+}
+
+.standings-row.is-me {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 210, 190, 0.14) 0%,
+    rgba(255, 255, 255, 0.03) 55%,
+    rgba(0, 210, 190, 0.06) 100%
+  );
+  box-shadow: inset 3px 0 0 var(--team-color, var(--teal-fl));
+}
+
+.standings-row.is-me:hover {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 210, 190, 0.2) 0%,
+    rgba(255, 255, 255, 0.05) 55%,
+    rgba(0, 210, 190, 0.1) 100%
+  );
+}
+
+.standings-row.is-me .st-pts-pill {
+  background: rgba(0, 210, 190, 0.18);
+  border: 1px solid rgba(0, 210, 190, 0.45);
+  color: #FFFFFF;
+}
+
+.leader-card.is-me,
+.chaser-card.is-me {
+  border-color: rgba(0, 210, 190, 0.55);
+  box-shadow: 0 0 0 1px rgba(0, 210, 190, 0.2), 0 8px 24px rgba(0, 0, 0, 0.3);
+}
+
+.participant-pill-btn.is-me {
+  border-color: rgba(0, 210, 190, 0.5);
+  background: linear-gradient(135deg, rgba(0, 210, 190, 0.11), var(--surface-1));
+}
+
+.participant-pill-btn.is-me.active {
+  border-color: var(--teal-fl);
+  background: linear-gradient(135deg, rgba(0, 210, 190, 0.18), var(--surface-2));
+}
+
+/* Modais compactos (Perfil, PIN de Organizador e Confirmação) */
+.modal-backdrop-top {
+  z-index: 75;
+}
+
+.modal-sheet-compact {
+  max-width: 480px;
+}
+
+.profile-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-option-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  border-left: 4px solid var(--team-color, var(--line-strong));
+  border-radius: var(--radius-sm);
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.profile-option-card:hover {
+  background: var(--surface-hover);
+}
+
+.profile-option-card.active {
+  border-color: rgba(0, 210, 190, 0.55);
+  border-left-color: var(--team-color, var(--teal-fl));
+  background: rgba(0, 210, 190, 0.1);
+}
+
+.pin-input-wrap {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.pin-input {
+  flex: 1;
+  font-family: var(--font-mono);
+  font-size: 1.08rem;
+  letter-spacing: 0.18em;
+}
+
+.modal-alert-error {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #FECACA;
+  font-size: 0.82rem;
+}
+
+.modal-alert-info {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border-left: 3px solid var(--teal-fl);
+  color: var(--text-secondary);
+  font-size: 0.81rem;
+}
+
+.modal-actions-row {
+  margin-top: 14px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.submitter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+}
+
+.organizer-status-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  margin-bottom: 14px;
+}
+
+.organizer-status-card.unlocked {
+  border-color: rgba(25, 195, 125, 0.4);
+  background: linear-gradient(90deg, rgba(25, 195, 125, 0.1), var(--surface-2));
+}
+

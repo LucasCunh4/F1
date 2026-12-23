@@ -70,6 +70,7 @@ function createSqliteHubHarness() {
   // Instancia hub mockando ctx do Durable Object com SQLite real
   const hub = Object.create(ChampionshipHub.prototype);
   hub.sql = sqlAdapter;
+  hub.env = { ADMIN_PIN: '  2025  ' };
   hub.ctx = {
     storage: { sql: sqlAdapter, transactionSync },
     getWebSockets: () => []
@@ -81,24 +82,38 @@ function createSqliteHubHarness() {
   return { hub, broadcasts };
 }
 
-test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reordenável, resultado oficial e integridade', () => {
+test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reordenável, proteção por PIN, resultado oficial e integridade', () => {
   const { hub, broadcasts } = createSqliteHubHarness();
+  const validPin = '2025';
 
   const initial = hub.buildSnapshot();
   assert.equal(initial.teams.length, 10);
   assert.equal(initial.drivers.length, 20);
   assert.equal(initial.circuits.length, 24);
   assert.equal(initial.rounds.length, 0);
+  assert.equal(initial.adminPinConfigured, true);
 
-  // 1. Vincular dois participantes humanos
+  // 0. Ações administrativas exigem PIN válido (401 sem PIN, 403 PIN errado)
+  assert.throws(
+    () => hub.executeCommand({ id: 'req-no-pin', type: 'upsert-participant', data: { name: 'Lucas', driverId: 'gabriel-bortoleto' } }),
+    (err) => err.code === 'ADMIN_PIN_REQUIRED' && err.status === 401
+  );
+  assert.throws(
+    () => hub.executeCommand({ id: 'req-bad-pin', type: 'upsert-participant', adminPin: '9999', data: { name: 'Lucas', driverId: 'gabriel-bortoleto' } }),
+    (err) => err.code === 'ADMIN_PIN_INVALID' && err.status === 403
+  );
+
+  // 1. Vincular dois participantes humanos (com PIN válido)
   hub.executeCommand({
     id: 'req-p1',
     type: 'upsert-participant',
+    adminPin: validPin,
     data: { name: 'Lucas', driverId: 'gabriel-bortoleto' }
   });
   hub.executeCommand({
     id: 'req-p2',
     type: 'upsert-participant',
+    adminPin: validPin,
     data: { name: 'Matheus', driverId: 'lewis-hamilton' }
   });
 
@@ -107,19 +122,22 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
     hub.executeCommand({
       id: 'req-p-dup',
       type: 'upsert-participant',
+      adminPin: validPin,
       data: { name: 'Outro', driverId: 'gabriel-bortoleto' }
     });
   }, /vinculado a outro participante/);
 
-  // 2. Adicionar duas etapas e reordenar
+  // 2. Adicionar duas etapas e reordenar (protegido por PIN)
   hub.executeCommand({
     id: 'req-r1',
     type: 'add-round',
+    adminPin: validPin,
     data: { circuitId: 'australia-melbourne', raceDate: '2025-03-16' }
   });
   hub.executeCommand({
     id: 'req-r2',
     type: 'add-round',
+    adminPin: validPin,
     data: { circuitId: 'brazil-interlagos', raceDate: '2025-05-04' }
   });
 
@@ -132,6 +150,7 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   hub.executeCommand({
     id: 'req-reorder',
     type: 'reorder-rounds',
+    adminPin: validPin,
     data: { orderedRoundIds: [snap.rounds[1].id, snap.rounds[0].id] }
   });
 
@@ -140,7 +159,7 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   assert.equal(snap.rounds[0].roundNumber, 1);
   assert.equal(snap.rounds[0].status, 'NEXT');
 
-  // 3. Registrar resultado completo da Etapa 1 (Bortoleto P1 + Volta Mais Rápida = 26 pts; Hamilton P2 = 18 pts)
+  // 3. Registrar resultado completo da Etapa 1 SEM PIN (sessão ainda em aberto)
   const orderedIds = [
     'gabriel-bortoleto',
     'lewis-hamilton',
@@ -157,12 +176,27 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   hub.executeCommand({
     id: 'req-save-res1',
     type: 'save-round-result',
+    actorName: 'Lucas (BOR)',
     data: {
       roundId: snap.rounds[0].id,
       sessionMode: 'FULL',
       positions
     }
   });
+
+  // Sobrescrever sessão já confirmada EXIGE PIN
+  assert.throws(
+    () => hub.executeCommand({
+      id: 'req-overwrite-no-pin',
+      type: 'save-round-result',
+      data: {
+        roundId: snap.rounds[0].id,
+        sessionMode: 'FULL',
+        positions
+      }
+    }),
+    (err) => err.code === 'ADMIN_PIN_REQUIRED' && err.status === 401
+  );
 
   // Idempotência: repetir mesmo requestId não duplica nem lança erro
   const dupAck = hub.executeCommand({
@@ -178,6 +212,7 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
 
   snap = hub.buildSnapshot();
   assert.equal(snap.rounds[0].status, 'COMPLETED');
+  assert.equal(snap.rounds[0].result.submittedBy, 'Lucas (BOR)');
   assert.equal(snap.rounds[1].status, 'NEXT');
   assert.equal(snap.standings[0].driverId, 'gabriel-bortoleto');
   assert.equal(snap.standings[0].totalPoints, 26);

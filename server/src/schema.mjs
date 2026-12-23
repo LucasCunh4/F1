@@ -90,6 +90,7 @@ export function initializeDatabase(sql, transactionSync) {
       round_id TEXT NOT NULL UNIQUE REFERENCES ChampionshipRounds(id) ON DELETE CASCADE,
       date TEXT NOT NULL,
       processing_status TEXT NOT NULL CHECK(processing_status IN ('QUALIFYING_RECORDED', 'CONFIRMED', 'PENDING_REVIEW')),
+      submitted_by TEXT,
       UNIQUE(championship_id, round_id)
     );
 
@@ -115,6 +116,12 @@ export function initializeDatabase(sql, transactionSync) {
     CREATE INDEX IF NOT EXISTS idx_positions_result ON RacePositions(race_result_id);
     CREATE INDEX IF NOT EXISTS idx_positions_driver ON RacePositions(driver_id);
   `);
+
+  // Migração segura para bancos SQLite existentes sem a coluna submitted_by
+  const raceResultCols = sql.exec("SELECT name FROM pragma_table_info('RaceResults')").toArray();
+  if (!raceResultCols.some((c) => c.name === 'submitted_by')) {
+    sql.exec('ALTER TABLE RaceResults ADD COLUMN submitted_by TEXT;');
+  }
 
   transactionSync(() => {
     for (const team of TEAMS_2025) {

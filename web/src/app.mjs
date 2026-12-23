@@ -1,8 +1,8 @@
-// Aplicativo principal F1 25 Campeonato.
-// Navegação mobile-first em 4 áreas: Início, Calendário, Estatísticas e Enviar resultado.
+// F1 25 Campeonato — Aplicação principal (Etapa 4)
+// Fluxo direto: Entrada -> Criar / Entrar por código ou link -> Campeonato (Início, Calendário, Estatísticas, Resultado).
 
 import { TEAMS_2025, DRIVERS_2025, enrichDriverWithTeam, TEAMS_BY_ID } from '../../shared/grid-2025.mjs';
-import { CIRCUITS_CATALOG } from '../../shared/circuits.mjs';
+import { CIRCUITS_CATALOG, OFFICIAL_SEASON_24_IDS, CIRCUITS_BY_ID } from '../../shared/circuits.mjs';
 import {
   RACE_STATUSES,
   calculateDriverRacePoints,
@@ -10,30 +10,26 @@ import {
 } from '../../shared/scoring.mjs';
 import {
   MAX_VISION_IMAGES,
-  VISION_CAPTURE_SCOPES,
-  VISION_PIPELINE_STEPS,
   validateVisionUploadDescriptor
 } from '../../shared/vision-contract.mjs';
 import {
-  PRODUCTION_API_URL,
-  isNativeAndroidRuntime,
-  getServerBaseUrl,
-  getServerBaseUrlOverride,
-  setServerBaseUrlOverride,
-  getClientActorLabel,
-  setClientActorLabel,
+  extractChampionshipCode,
+  buildInviteUrl,
+  getActiveChampionshipCode,
+  setActiveChampionshipCode,
+  clearActiveChampionshipCode,
+  getSavedSessionForCode,
+  saveSessionForCode,
+  removeSessionForCode,
+  getRecentChampionships,
   resolveActiveUserProfile,
-  saveUserProfileParticipant,
-  saveUserProfileVisitor,
-  getEffectiveActorName,
-  isAdminUnlocked,
-  setStoredAdminPin,
-  clearStoredAdminPin
+  getEffectiveActorName
 } from './config.mjs';
 import { createRealtimeClient } from './connection.mjs';
-import { buildIsolatedDemoState } from './demo-data.mjs';
 import { renderPositionDistributionSvg, renderPerformanceEvolutionSvg } from './charts.mjs';
 import { compressImageForVision } from './image-utils.mjs';
+
+const DRIVERS_ENRICHED = DRIVERS_2025.map((d) => enrichDriverWithTeam(d, TEAMS_BY_ID));
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -45,16 +41,10 @@ function escapeHtml(value) {
 }
 
 function formatDateBr(isoDate) {
-  if (!isoDate) return 'Data a definir';
+  if (!isoDate) return '';
   const parts = String(isoDate).slice(0, 10).split('-');
   if (parts.length !== 3) return isoDate;
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
-}
-
-function formatChampStatus(status) {
-  if (status === 'ACTIVE') return 'Em andamento';
-  if (status === 'FINISHED') return 'Encerrado';
-  return 'Planejado';
 }
 
 function formatRoundStatus(status) {
@@ -63,78 +53,60 @@ function formatRoundStatus(status) {
   return { label: 'Futura', cls: 'status-upcoming' };
 }
 
-function createEmptyFallbackState() {
-  const teams = TEAMS_2025.map((t) => ({ ...t, secondaryColors: [...t.secondaryColors] }));
-  const drivers = DRIVERS_2025.map((d) => enrichDriverWithTeam(d, TEAMS_BY_ID));
-  return {
-    v: 1,
-    source: 'UNSYNCED_PLACEHOLDER',
-    isDemo: false,
-    version: 0,
-    championships: [],
-    activeChampionship: {
-      id: 'offline-placeholder',
-      name: 'Campeonato F1 25',
-      season: 2025,
-      status: 'ACTIVE'
-    },
-    teams,
-    drivers,
-    circuits: [...CIRCUITS_CATALOG],
-    participants: [],
-    rounds: [],
-    standings: drivers.map((d, idx) => ({
-      position: idx + 1,
-      driverId: d.id,
-      code: d.code,
-      carNumber: d.carNumber,
-      driverName: d.name,
-      nationality: d.nationality,
-      flag: d.flag,
-      teamId: d.teamId,
-      teamName: d.teamName,
-      teamColor: d.teamColor,
-      isParticipant: false,
-      participantName: null,
-      totalPoints: 0,
-      wins: 0,
-      podiums: 0,
-      poles: 0,
-      fastestLaps: 0,
-      racesDisputed: 0,
-      gapToLeader: 0,
-      tieBreakNote: null
-    })),
-    participantProfiles: []
-  };
+function getCircuitLabel(circuit) {
+  if (!circuit) return 'Pista';
+  return circuit.shortName || circuit.grandPrix || circuit.name || 'Pista';
+}
+
+function getDisplayDriverLabel(driverId, driversMap, participantsByDriver) {
+  const driver = driversMap[driverId];
+  const participant = participantsByDriver[driverId];
+  if (participant) {
+    const humanName = participant.photoName || participant.name;
+    return `${humanName} (${driver?.teamName || 'Equipe'})`;
+  }
+  return driver ? `${driver.name} (${driver.teamName})` : driverId;
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 const client = createRealtimeClient();
-const demoDataset = buildIsolatedDemoState();
 
 const uiState = {
+  screen: 'entry', // 'entry' | 'create' | 'join' | 'championship'
   activeTab: 'home', // 'home' | 'calendar' | 'stats' | 'submit'
-  demoMode: false,
-  standingsFilter: 'ALL', // 'ALL' | 'PARTICIPANTS'
+  standingsTab: 'DRIVERS', // 'DRIVERS' | 'CONSTRUCTORS'
   calendarEditMode: false,
   selectedParticipantId: null,
   selectedCircuitFilterId: '',
   evolutionChartMode: 'points', // 'points' | 'position'
+
+  // Modais
+  inviteModalOpen: false,
+  menuModalOpen: false,
   roundDetailModalId: null,
-  roundDetailTab: 'RACE', // 'RACE' | 'QUALIFYING'
-  leagueModalOpen: false,
-  profileModalOpen: false,
-  profileAutoPrompted: false,
-
-  adminPinModal: {
-    open: false,
-    reason: '',
-    error: '',
-    busy: false,
-    showPin: false,
-    resolve: null
-  },
-
+  roundDetailTab: 'RACE',
   confirmModal: {
     open: false,
     kicker: 'CONFIRMAÇÃO',
@@ -145,18 +117,40 @@ const uiState = {
     resolve: null
   },
 
-  // Aba 4: Enviar resultado + Gemini Vision
+  // Fluxo Criar Campeonato (2 passos)
+  createFlow: {
+    step: 1, // 1: Pistas e ordem | 2: Seu assento
+    name: '',
+    selectedCircuitIds: [...OFFICIAL_SEASON_24_IDS],
+    driverId: '',
+    photoName: '',
+    submitting: false,
+    error: ''
+  },
+
+  // Fluxo Entrar em Campeonato (código/link -> seleção de assento)
+  joinFlow: {
+    codeInput: '',
+    loading: false,
+    error: '',
+    snapshot: null, // Snapshot carregado do campeonato alvo
+    selectedDriverId: '',
+    photoName: '',
+    submitting: false
+  },
+
+  // Aba 4: Enviar resultado (área unificada de 1 a 2 fotos)
   submitRoundId: '',
   submitCaptureScope: 'RACE',
-  visionPhotos: [null, null], // [{ url, base64Data, name, mimeType, originalBytes, sizeBytes, width, height }]
-  visionCompressingSlot: null,
+  visionPhotos: [], // até 2 itens: [{ url, base64Data, name, mimeType, sizeBytes, width, height }]
+  visionCompressing: false,
   visionAnalyzing: false,
   visionError: '',
   visionErrorDetail: '',
   visionSummary: null,
   manualEditorOpen: false,
   manualSessionMode: 'FULL', // 'FULL' | 'QUALIFYING_ONLY'
-  manualRows: [] // 20 linhas editáveis
+  manualRows: []
 };
 
 let toastTimer = null;
@@ -168,31 +162,49 @@ function showToast(message) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     el.classList.add('hidden');
-  }, 3800);
+  }, 3400);
 }
 
 function getActiveData() {
-  if (uiState.demoMode) {
-    return demoDataset;
-  }
-  return client.current.state || createEmptyFallbackState();
+  return client.current.state || null;
+}
+
+function getActiveCode() {
+  return client.current.code || getActiveChampionshipCode();
 }
 
 function getUserProfile(data = getActiveData()) {
-  return resolveActiveUserProfile(data.participants || [], data.drivers || []);
+  if (!data) return { mode: 'unset', participant: null, driver: null };
+  return resolveActiveUserProfile(getActiveCode(), data.participants || [], data.drivers || []);
 }
 
 function getMyParticipantId(data = getActiveData()) {
-  const profile = getUserProfile(data);
-  return profile.mode === 'participant' ? profile.participant?.id || null : null;
+  const p = getUserProfile(data);
+  return p.mode === 'participant' ? p.participant?.id || null : null;
 }
 
 function getMyDriverId(data = getActiveData()) {
-  const profile = getUserProfile(data);
-  return profile.mode === 'participant' ? profile.participant?.driverId || null : null;
+  const p = getUserProfile(data);
+  return p.mode === 'participant' ? p.participant?.driverId || null : null;
+}
+
+function getMyTeamId(data = getActiveData()) {
+  const p = getUserProfile(data);
+  return p.mode === 'participant' ? p.driver?.teamId || null : null;
+}
+
+function updateBrowserUrlCode(code) {
+  if (typeof window === 'undefined' || !window.history?.replaceState) return;
+  try {
+    const url = new URL(window.location.href);
+    if (code) url.searchParams.set('code', code);
+    else url.searchParams.delete('code');
+    window.history.replaceState({}, '', url.toString());
+  } catch {}
 }
 
 function buildDefaultManualRows(data, roundId) {
+  if (!data) return [];
   const round = data.rounds.find((r) => r.id === roundId) || null;
   if (round?.result?.positions?.length === 20) {
     return [...round.result.positions]
@@ -216,6 +228,7 @@ function buildDefaultManualRows(data, roundId) {
 
 function syncManualRowsWithRound(forceReset = false) {
   const data = getActiveData();
+  if (!data) return;
   if (!uiState.submitRoundId || !data.rounds.some((r) => r.id === uiState.submitRoundId)) {
     const preferred =
       data.rounds.find((r) => r.status === 'NEXT') ||
@@ -229,382 +242,699 @@ function syncManualRowsWithRound(forceReset = false) {
   }
 }
 
+function isOverwritingConfirmedSession(round, sessionMode) {
+  if (!round?.result) return false;
+  const status = round.result.processingStatus;
+  if (status === 'CONFIRMED') return true;
+  if (status === 'QUALIFYING_RECORDED' && String(sessionMode || 'FULL').toUpperCase() === 'QUALIFYING_ONLY') {
+    return true;
+  }
+  return false;
+}
+
+/* ==========================================================================
+   FLUXOS DE ONBOARDING: ENTRADA, CRIAR E ENTRAR POR CÓDIGO/LINK
+   ========================================================================== */
+function renderEntryScreen() {
+  const recents = getRecentChampionships(3);
+  return `
+    <div class="onboarding-wrap entry-wrap">
+      <div class="entry-hero">
+        <div class="f1-mark f1-mark-lg" aria-hidden="true">
+          <span class="f1-mark-stripe"></span>
+          <span class="f1-mark-text">F1<span>25</span></span>
+        </div>
+        <h1 class="entry-title">F1 25 Campeonato</h1>
+        <p class="entry-sub">Classificação em tempo real, calendário e leitura de resultados por foto.</p>
+      </div>
+
+      <div class="entry-actions">
+        <button type="button" class="btn btn-primary btn-xl" data-action="go-create">
+          Criar campeonato
+        </button>
+        <button type="button" class="btn btn-secondary btn-xl" data-action="go-join">
+          Entrar em um campeonato
+        </button>
+      </div>
+
+      ${recents.length > 0 ? `
+        <div class="recent-leagues-block">
+          <span class="section-kicker">CONTINUAR DE ONDE PAROU</span>
+          <div class="recent-leagues-list">
+            ${recents.map((item) => `
+              <button type="button" class="recent-league-btn" data-action="resume-championship" data-code="${escapeHtml(item.code)}">
+                <div class="recent-league-main">
+                  <strong>${escapeHtml(item.name || 'Campeonato F1 25')}</strong>
+                  <span class="recent-league-meta">
+                    #${escapeHtml(item.code)}${item.photoName ? ` · ${escapeHtml(item.photoName)}` : ' · Visitante'}
+                  </span>
+                </div>
+                <span class="recent-arrow">→</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderCreateScreen() {
+  const cf = uiState.createFlow;
+  const selectedSet = new Set(cf.selectedCircuitIds);
+  const standardTracks = CIRCUITS_CATALOG.filter((c) => !c.isInverted);
+  const invertedTracks = CIRCUITS_CATALOG.filter((c) => c.isInverted);
+
+  const stepHeader = `
+    <div class="flow-topbar">
+      <button type="button" class="btn btn-xs btn-ghost" data-action="${cf.step === 1 ? 'back-to-entry' : 'create-prev-step'}">
+        ← Voltar
+      </button>
+      <div class="step-pills">
+        <span class="step-pill ${cf.step === 1 ? 'active' : 'done'}">1. Pistas</span>
+        <span class="step-pill ${cf.step === 2 ? 'active' : ''}">2. Seu assento</span>
+      </div>
+    </div>
+  `;
+
+  if (cf.step === 1) {
+    return `
+      <div class="onboarding-wrap flow-wrap">
+        ${stepHeader}
+        <h2 class="flow-title">Monte o calendário</h2>
+
+        <div class="card">
+          <div class="field-group" style="margin-bottom:12px">
+            <label class="field-label" for="createChampNameInput">Nome do campeonato (opcional)</label>
+            <input
+              id="createChampNameInput"
+              type="text"
+              maxlength="64"
+              class="input-control"
+              placeholder="Campeonato F1 25"
+              value="${escapeHtml(cf.name)}"
+            >
+          </div>
+
+          <div class="quick-preset-row">
+            <button type="button" class="btn btn-xs btn-secondary" data-action="create-preset-24">Temporada oficial (24)</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-action="create-preset-27">Todas (27)</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-action="create-clear-tracks">Limpar</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-row-between" style="margin-bottom:10px">
+            <h3 class="card-subtitle">Ordem selecionada (${cf.selectedCircuitIds.length})</h3>
+          </div>
+          ${cf.selectedCircuitIds.length > 0 ? `
+            <div class="selected-tracks-list">
+              ${cf.selectedCircuitIds.map((cId, idx) => {
+                const c = CIRCUITS_BY_ID[cId];
+                if (!c) return '';
+                return `
+                  <div class="selected-track-row">
+                    <span class="track-order-num tabular">${String(idx + 1).padStart(2, '0')}</span>
+                    <span class="track-flag">${escapeHtml(c.flag)}</span>
+                    <span class="track-name-text">
+                      ${escapeHtml(c.shortName)}
+                      ${c.isInverted ? `<span class="inverted-chip">INVERTIDA</span>` : ''}
+                    </span>
+                    <div class="row-move-btns">
+                      <button type="button" class="row-move-btn" data-action="create-move-track" data-idx="${idx}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
+                      <button type="button" class="row-move-btn" data-action="create-move-track" data-idx="${idx}" data-dir="1" ${idx === cf.selectedCircuitIds.length - 1 ? 'disabled' : ''} aria-label="Descer">↓</button>
+                      <button type="button" class="row-move-btn row-remove-btn" data-action="create-remove-track" data-idx="${idx}" aria-label="Remover">✕</button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          ` : `
+            <div class="inline-empty">Selecione ao menos 1 pista abaixo.</div>
+          `}
+        </div>
+
+        <div class="card">
+          <h3 class="card-subtitle" style="margin-bottom:10px">Pistas oficiais F1 25 (24)</h3>
+          <div class="track-picker-grid">
+            ${standardTracks.map((c) => {
+              const active = selectedSet.has(c.id);
+              return `
+                <button type="button" class="track-chip-btn ${active ? 'selected' : ''}" data-action="create-toggle-track" data-circuit-id="${escapeHtml(c.id)}">
+                  <span class="track-flag">${escapeHtml(c.flag)}</span>
+                  <span class="track-chip-label">${escapeHtml(c.shortName)}</span>
+                  <span class="track-check">${active ? '✓' : '+'}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+
+          <h3 class="card-subtitle" style="margin:14px 0 10px">Pistas invertidas oficiais (3)</h3>
+          <div class="track-picker-grid">
+            ${invertedTracks.map((c) => {
+              const active = selectedSet.has(c.id);
+              return `
+                <button type="button" class="track-chip-btn ${active ? 'selected' : ''}" data-action="create-toggle-track" data-circuit-id="${escapeHtml(c.id)}">
+                  <span class="track-flag">${escapeHtml(c.flag)}</span>
+                  <span class="track-chip-label">${escapeHtml(c.shortName)}</span>
+                  <span class="track-check">${active ? '✓' : '+'}</span>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="flow-footer-sticky">
+          <button
+            type="button"
+            class="btn btn-primary btn-lg"
+            style="width:100%"
+            data-action="create-next-step"
+            ${cf.selectedCircuitIds.length === 0 ? 'disabled' : ''}
+          >
+            Próximo: Escolher assento (${cf.selectedCircuitIds.length}) →
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  // Passo 2: Seu assento no grid
+  return `
+    <div class="onboarding-wrap flow-wrap">
+      ${stepHeader}
+      <h2 class="flow-title">Escolha seu assento no grid</h2>
+
+      <form id="createFinishForm">
+        <div class="card">
+          <div class="seat-grid">
+            ${DRIVERS_ENRICHED.map((d) => {
+              const isSelected = cf.driverId === d.id;
+              return `
+                <button
+                  type="button"
+                  class="seat-card ${isSelected ? 'selected' : ''}"
+                  style="--team-color:${escapeHtml(d.teamColor)}"
+                  data-action="create-select-driver"
+                  data-driver-id="${escapeHtml(d.id)}"
+                >
+                  <span class="seat-bar"></span>
+                  <div class="seat-info">
+                    <div class="seat-driver">${escapeHtml(d.flag)} ${escapeHtml(d.name)}</div>
+                    <div class="seat-team">${escapeHtml(d.teamName)} · #${d.carNumber}</div>
+                  </div>
+                  ${isSelected ? `<span class="me-badge">SEU</span>` : ''}
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="field-group">
+            <label class="field-label" for="createPhotoNameInput">Nome exato nas fotos *</label>
+            <input
+              id="createPhotoNameInput"
+              name="photoName"
+              type="text"
+              maxlength="40"
+              class="input-control"
+              placeholder="Ex.: LucasF1_25 (igual aparece no jogo)"
+              value="${escapeHtml(cf.photoName)}"
+              ${cf.submitting ? 'disabled' : ''}
+              required
+            >
+          </div>
+          ${cf.error ? `<div class="modal-alert-error" role="alert">${escapeHtml(cf.error)}</div>` : ''}
+        </div>
+
+        <div class="flow-footer-sticky">
+          <button
+            type="submit"
+            class="btn btn-primary btn-lg"
+            style="width:100%"
+            ${!cf.driverId || !cf.photoName.trim() || cf.submitting ? 'disabled' : ''}
+          >
+            ${cf.submitting ? 'Criando campeonato...' : 'Criar campeonato'}
+          </button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+function renderJoinScreen() {
+  const jf = uiState.joinFlow;
+
+  if (!jf.snapshot) {
+    return `
+      <div class="onboarding-wrap flow-wrap-narrow">
+        <div class="flow-topbar">
+          <button type="button" class="btn btn-xs btn-ghost" data-action="back-to-entry">← Voltar</button>
+        </div>
+        <h2 class="flow-title">Entrar em um campeonato</h2>
+
+        <form id="joinCodeForm" class="card">
+          <div class="field-group">
+            <label class="field-label" for="joinCodeInput">Código ou link de convite</label>
+            <input
+              id="joinCodeInput"
+              name="codeInput"
+              type="text"
+              autocomplete="off"
+              spellcheck="false"
+              class="input-control code-input-big"
+              placeholder="Ex.: A7K9P2 ou cole o link"
+              value="${escapeHtml(jf.codeInput)}"
+              ${jf.loading ? 'disabled' : ''}
+              required
+            >
+          </div>
+          ${jf.error ? `<div class="modal-alert-error" role="alert">${escapeHtml(jf.error)}</div>` : ''}
+          <div style="margin-top:14px">
+            <button type="submit" class="btn btn-primary btn-lg" style="width:100%" ${jf.loading ? 'disabled' : ''}>
+              ${jf.loading ? 'Buscando liga...' : 'Continuar →'}
+            </button>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  // Campeonato encontrado -> Seleção de assento
+  const snap = jf.snapshot;
+  const occupiedByDriver = new Map((snap.participants || []).map((p) => [p.driverId, p]));
+  const drivers = snap.drivers || DRIVERS_ENRICHED;
+
+  return `
+    <div class="onboarding-wrap flow-wrap">
+      <div class="flow-topbar">
+        <button type="button" class="btn btn-xs btn-ghost" data-action="join-reset-code">← Outro código</button>
+        <span class="code-chip">#${escapeHtml(snap.code)}</span>
+      </div>
+
+      <div style="margin-bottom:14px">
+        <h2 class="flow-title" style="margin-bottom:2px">${escapeHtml(snap.activeChampionship?.name || 'Campeonato F1 25')}</h2>
+        <div style="font-size:0.84rem;color:var(--text-secondary)">
+          Escolha qual piloto você vai substituir · ${(snap.rounds || []).length} etapa(s)
+        </div>
+      </div>
+
+      <form id="joinSeatForm">
+        <div class="card">
+          <div class="seat-grid">
+            ${drivers.map((d) => {
+              const holder = occupiedByDriver.get(d.id) || null;
+              const isSelected = !holder && jf.selectedDriverId === d.id;
+              if (holder) {
+                return `
+                  <button
+                    type="button"
+                    class="seat-card occupied"
+                    style="--team-color:${escapeHtml(d.teamColor)}"
+                    data-action="join-reclaim-seat"
+                    data-participant-id="${escapeHtml(holder.id)}"
+                  >
+                    <span class="seat-bar"></span>
+                    <div class="seat-info">
+                      <div class="seat-driver">👤 ${escapeHtml(holder.photoName || holder.name)}</div>
+                      <div class="seat-team">${escapeHtml(d.teamName)} · ${escapeHtml(d.name)}</div>
+                    </div>
+                    <span class="occupied-chip">OCUPADO</span>
+                  </button>
+                `;
+              }
+              return `
+                <button
+                  type="button"
+                  class="seat-card ${isSelected ? 'selected' : ''}"
+                  style="--team-color:${escapeHtml(d.teamColor)}"
+                  data-action="join-select-driver"
+                  data-driver-id="${escapeHtml(d.id)}"
+                >
+                  <span class="seat-bar"></span>
+                  <div class="seat-info">
+                    <div class="seat-driver">${escapeHtml(d.flag)} ${escapeHtml(d.name)}</div>
+                    <div class="seat-team">${escapeHtml(d.teamName)} · #${d.carNumber}</div>
+                  </div>
+                  ${isSelected ? `<span class="me-badge">LIVRE</span>` : ''}
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="field-group">
+            <label class="field-label" for="joinPhotoNameInput">Nome exato nas fotos *</label>
+            <input
+              id="joinPhotoNameInput"
+              name="photoName"
+              type="text"
+              maxlength="40"
+              class="input-control"
+              placeholder="Ex.: JoaoF1 (igual aparece no jogo)"
+              value="${escapeHtml(jf.photoName)}"
+              ${jf.submitting ? 'disabled' : ''}
+              required
+            >
+          </div>
+          ${jf.error ? `<div class="modal-alert-error" role="alert">${escapeHtml(jf.error)}</div>` : ''}
+        </div>
+
+        <div class="flow-footer-sticky" style="display:flex;flex-direction:column;gap:8px">
+          <button
+            type="submit"
+            class="btn btn-primary btn-lg"
+            style="width:100%"
+            ${!jf.selectedDriverId || !jf.photoName.trim() || jf.submitting ? 'disabled' : ''}
+          >
+            ${jf.submitting ? 'Entrando...' : 'Entrar no campeonato'}
+          </button>
+          <button type="button" class="btn btn-ghost btn-sm" style="width:100%" data-action="join-as-visitor" ${jf.submitting ? 'disabled' : ''}>
+            Apenas acompanhar (Visitante)
+          </button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+/* ==========================================================================
+   CABEÇALHO DO CAMPEONATO ATIVO
+   ========================================================================== */
 function renderHeader() {
   const data = getActiveData();
   const conn = client.current;
-  const champ = data.activeChampionship;
+  const code = data?.code || getActiveCode();
+  const champ = data?.activeChampionship;
   const profile = getUserProfile(data);
 
   document.getElementById('headerChampionshipName').textContent =
     champ?.name || 'Campeonato F1 25';
-  document.getElementById('headerSeasonBadge').textContent =
-    `TEMPORADA ${champ?.season || 2025} · ${formatChampStatus(champ?.status).toUpperCase()}`;
-
-  const organizerBtn = document.getElementById('organizerStatusBtn');
-  if (organizerBtn) {
-    organizerBtn.classList.toggle('hidden', uiState.demoMode || !isAdminUnlocked());
-  }
+  document.getElementById('headerCodeText').textContent = code || '------';
 
   const profileDot = document.getElementById('headerProfileDot');
   const profileLabel = document.getElementById('headerProfileLabel');
-  if (profileDot && profileLabel) {
-    if (profile.mode === 'participant' && profile.participant) {
-      profileDot.classList.remove('hidden');
-      profileDot.style.setProperty('--profile-color', profile.driver?.teamColor || '#00D2BE');
-      const codeSuffix = profile.driver?.code ? ` · ${profile.driver.code}` : '';
-      profileLabel.textContent = `${profile.participant.name}${codeSuffix}`;
-    } else if (profile.mode === 'visitor') {
-      profileDot.classList.add('hidden');
-      profileLabel.textContent = '👁 Visitante';
-    } else {
-      profileDot.classList.add('hidden');
-      profileLabel.textContent = '👤 Perfil';
-    }
-  }
-
-  const demoBanner = document.getElementById('demoBanner');
-  const toggleDemoBtn = document.getElementById('toggleDemoBtn');
-  const toggleDemoLabel = document.getElementById('toggleDemoLabel');
-
-  if (uiState.demoMode) {
-    demoBanner.classList.remove('hidden');
-    toggleDemoBtn.classList.add('active-demo');
-    toggleDemoLabel.textContent = 'Demo Ativo';
+  if (profile.mode === 'participant' && profile.participant) {
+    profileDot.classList.remove('hidden');
+    profileDot.style.setProperty('--profile-color', profile.driver?.teamColor || '#00D2BE');
+    profileLabel.textContent = profile.participant.photoName || profile.participant.name;
   } else {
-    demoBanner.classList.add('hidden');
-    toggleDemoBtn.classList.remove('active-demo');
-    toggleDemoLabel.textContent = 'Modo Demo';
+    profileDot.classList.add('hidden');
+    profileLabel.textContent = 'Visitante';
   }
 
   const syncPill = document.getElementById('syncStatusPill');
   const syncText = document.getElementById('syncStatusText');
   syncPill.className = 'sync-pill';
 
-  if (uiState.demoMode) {
-    syncPill.classList.add('sync-demo');
-    syncText.textContent = 'DEMONSTRAÇÃO';
-  } else if (conn.status === 'connected') {
+  if (conn.status === 'connected') {
     syncPill.classList.add('sync-live');
-    const peers = data.connectedClients || 1;
-    syncText.textContent = peers > 1 ? `AO VIVO · ${peers} ONLINE` : 'AO VIVO · WS';
+    const peers = data?.connectedClients || 1;
+    syncText.textContent = peers > 1 ? `AO VIVO · ${peers}` : 'AO VIVO';
   } else if (conn.status === 'http-ready') {
     syncPill.classList.add('sync-live');
-    syncText.textContent = 'SINCRONIZADO';
+    syncText.textContent = 'ONLINE';
   } else if (conn.status === 'connecting' || conn.status === 'reconnecting') {
     syncPill.classList.add('sync-connecting');
-    syncText.textContent = 'SINCRONIZANDO...';
+    syncText.textContent = 'CONECTANDO';
   } else {
     syncPill.classList.add('sync-offline');
-    syncText.textContent = 'SEM CONEXÃO';
+    syncText.textContent = 'OFFLINE';
   }
 }
 
 /* ==========================================================================
-   1. TELA INÍCIO — CAMPEONATO E CLASSIFICAÇÃO GERAL
+   1. INÍCIO (ENXUTO: PRÓXIMA PISTA, ÚLTIMA PISTA + PÓDIO/POSIÇÃO, TABELA)
    ========================================================================== */
 function renderHomeView() {
   const container = document.getElementById('view-home');
   const data = getActiveData();
-  const standings = data.standings || [];
-  const myDriverId = getMyDriverId(data);
-  const completedRounds = data.rounds.filter((r) => r.status === 'COMPLETED');
-  const nextRound = data.rounds.find((r) => r.status === 'NEXT') || null;
-  const lastCompletedRound = completedRounds.length > 0
-    ? completedRounds[completedRounds.length - 1]
-    : null;
 
-  const leader = standings[0] || null;
-  const second = standings[1] || null;
-  const third = standings[2] || null;
-
-  const filteredStandings =
-    uiState.standingsFilter === 'PARTICIPANTS'
-      ? standings.filter((row) => row.isParticipant)
-      : standings;
-
-  const hasOfficialConnection = uiState.demoMode || Boolean(client.current.state);
-
-  const connectionCallout = !hasOfficialConnection
-    ? `
-      <div class="card" style="margin-bottom:14px;border-color:rgba(239,68,68,0.35)">
-        <span class="section-kicker">FONTE OFICIAL COMPARTILHADA</span>
-        <h2 class="section-title" style="font-size:1.02rem">Servidor oficial não conectado</h2>
-        <p style="margin:6px 0 12px;font-size:0.84rem;color:var(--text-secondary)">
-          Este aplicativo nunca grava resultados oficiais apenas no aparelho local. Verifique sua conexão ou configure o servidor em <strong>Pilotos &amp; Liga</strong>, ou ative o <strong>Modo Demo</strong> para explorar os recursos visuais.
-        </p>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn btn-sm btn-primary" data-action="open-league-modal">Configurar Servidor / Liga</button>
-          <button type="button" class="btn btn-sm btn-secondary" data-action="enable-demo">Explorar Dados Demonstrativos</button>
-        </div>
+  if (!data) {
+    const conn = client.current;
+    container.innerHTML = `
+      <div class="card" style="text-align:center;padding:28px 18px">
+        ${conn.status === 'offline' ? `
+          <h3 style="margin:0 0 8px">Sem conexão com o servidor</h3>
+          <div style="display:flex;justify-content:center;gap:8px;margin-top:12px">
+            <button type="button" class="btn btn-sm btn-primary" data-action="retry-connect">Tentar novamente</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-action="leave-to-entry">Trocar campeonato</button>
+          </div>
+        ` : `
+          <div class="vision-spinner" style="margin:0 auto 10px"></div>
+          <div style="color:var(--text-secondary);font-size:0.88rem">Carregando campeonato...</div>
+        `}
       </div>
-    `
-    : '';
+    `;
+    return;
+  }
 
-  const leaderIsMe = Boolean(leader && myDriverId && leader.driverId === myDriverId);
-  const leaderHtml = leader
+  const myDriverId = getMyDriverId(data);
+  const myTeamId = getMyTeamId(data);
+  const rounds = data.rounds || [];
+  const completedRounds = rounds.filter((r) => r.status === 'COMPLETED');
+  const nextRound = rounds.find((r) => r.status === 'NEXT') || null;
+  const lastRound = completedRounds.length > 0 ? completedRounds[completedRounds.length - 1] : null;
+
+  // 1. Card Próxima Pista
+  const nextCardHtml = nextRound
     ? `
-      <div class="podium-grid">
-        <article class="leader-card ${leaderIsMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(leader.teamColor)}">
-          <span class="leader-team-bar"></span>
-          <span class="leader-number-watermark">#${escapeHtml(leader.carNumber)}</span>
-          <div class="leader-top">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <span class="pos-badge pos-1">P1 · LÍDER</span>
-              ${leader.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(leader.participantName)}</span>` : ''}
-              ${leaderIsMe ? `<span class="me-badge">VOCÊ</span>` : ''}
-            </div>
-            <span class="season-tag">CLASSIFICAÇÃO GERAL</span>
-          </div>
-          <h2 class="leader-driver">
-            <span>${escapeHtml(leader.flag)}</span>
-            <span>${escapeHtml(leader.driverName)}</span>
-          </h2>
-          <div class="team-inline" style="--team-color:${escapeHtml(leader.teamColor)}">
-            <span class="team-dot"></span>
-            <span>${escapeHtml(leader.teamName)}</span>
-          </div>
-          <div class="leader-stats-row">
-            <div class="leader-points-big tabular">
-              ${leader.totalPoints}<small>PTS</small>
-            </div>
-            <div class="leader-mini-metrics">
-              <span>Vitórias: <strong>${leader.wins}</strong></span>
-              <span>Pódios: <strong>${leader.podiums}</strong></span>
-              <span>Poles: <strong>${leader.poles || 0}</strong></span>
-            </div>
-          </div>
-        </article>
+      <article class="spotlight-card">
+        <div class="spotlight-top">
+          <span class="section-kicker">PRÓXIMA PISTA</span>
+          <span class="round-status-badge status-next">ETAPA ${nextRound.roundNumber}</span>
+        </div>
+        <h2 class="spotlight-track">
+          <span>${escapeHtml(nextRound.circuit?.flag || '🏁')}</span>
+          <span>${escapeHtml(getCircuitLabel(nextRound.circuit))}</span>
+        </h2>
+        <div class="spotlight-footer">
+          <span class="spotlight-meta">${nextRound.raceDate ? escapeHtml(formatDateBr(nextRound.raceDate)) : `${completedRounds.length}/${rounds.length} concluídas`}</span>
+          <button type="button" class="btn btn-xs btn-primary" data-action="jump-submit-round" data-round-id="${escapeHtml(nextRound.id)}">
+            Enviar resultado
+          </button>
+        </div>
+      </article>
+    `
+    : `
+      <article class="spotlight-card">
+        <div class="spotlight-top">
+          <span class="section-kicker">PRÓXIMA PISTA</span>
+          <span class="round-status-badge status-completed">CONCLUÍDO</span>
+        </div>
+        <h2 class="spotlight-track">Temporada finalizada</h2>
+        <div class="spotlight-footer">
+          <span class="spotlight-meta">${completedRounds.length}/${rounds.length} etapas</span>
+          <button type="button" class="btn btn-xs btn-secondary" data-action="switch-tab" data-tab="calendar">Calendário</button>
+        </div>
+      </article>
+    `;
 
-        <div class="chasers-row">
-          ${[second, third].map((entry, idx) => {
-            if (!entry) return '';
-            const posNum = idx + 2;
-            const entryIsMe = Boolean(myDriverId && entry.driverId === myDriverId);
+  // 2. Card Última Pista (Pódio 1º, 2º, 3º + Sua posição)
+  let lastCardHtml = '';
+  if (lastRound && lastRound.result) {
+    const podium = (lastRound.result.podium || []).slice(0, 3);
+    const myRaceEntry = myDriverId
+      ? (lastRound.result.positions || []).find((p) => p.driverId === myDriverId) || null
+      : null;
+
+    lastCardHtml = `
+      <article class="spotlight-card">
+        <div class="spotlight-top">
+          <span class="section-kicker" style="color:var(--emerald)">ÚLTIMA PISTA</span>
+          <span class="round-status-badge status-completed">ETAPA ${lastRound.roundNumber}</span>
+        </div>
+        <h2 class="spotlight-track">
+          <span>${escapeHtml(lastRound.circuit?.flag || '🏁')}</span>
+          <span>${escapeHtml(getCircuitLabel(lastRound.circuit))}</span>
+        </h2>
+        <div class="mini-podium">
+          ${podium.map((entry) => {
+            const isMe = Boolean(myDriverId && entry.driverId === myDriverId);
             return `
-              <article class="chaser-card ${entryIsMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(entry.teamColor)}">
-                <span class="leader-team-bar"></span>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
-                  <span class="pos-badge pos-${posNum}">P${posNum}</span>
-                  <div style="display:flex;align-items:center;gap:5px">
-                    ${entryIsMe ? `<span class="me-badge">VOCÊ</span>` : ''}
-                    ${entry.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(entry.participantName)}</span>` : `<span class="season-tag">IA</span>`}
-                  </div>
-                </div>
-                <h3 class="chaser-name">${escapeHtml(entry.flag)} ${escapeHtml(entry.driverName)}</h3>
-                <div class="team-inline" style="--team-color:${escapeHtml(entry.teamColor)};font-size:0.78rem">
-                  <span class="team-dot"></span>
-                  <span>${escapeHtml(entry.teamName)}</span>
-                </div>
-                <div class="chaser-bottom">
-                  <span class="chaser-pts tabular">${entry.totalPoints} <small style="font-size:0.7rem;color:var(--text-muted)">PTS</small></span>
-                  <span class="tabular" style="font-size:0.74rem;color:var(--text-muted)">
-                    ${entry.gapToLeader > 0 ? `-${entry.gapToLeader} pts` : 'Empatado'} · ${entry.wins}V / ${entry.podiums}P
-                  </span>
-                </div>
-              </article>
+              <div class="mini-podium-row ${isMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(entry.teamColor)}">
+                <span class="pos-badge pos-${entry.finishPosition}">${entry.finishPosition}º</span>
+                <span class="mini-podium-stripe"></span>
+                <span class="mini-podium-name">${escapeHtml(entry.displayName || entry.driverName)}</span>
+                ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+              </div>
             `;
           }).join('')}
         </div>
-      </div>
-    `
-    : '';
-
-  const nextRaceCard = nextRound
-    ? `
-      <article class="race-spotlight-card">
-        <div>
-          <div class="race-spotlight-top">
-            <span class="section-kicker">PRÓXIMA CORRIDA</span>
-            <span class="round-status-badge status-next">ETAPA ${nextRound.roundNumber}</span>
+        ${myRaceEntry ? `
+          <div class="my-last-pos-strip">
+            <span>Sua posição</span>
+            <strong class="tabular">
+              ${myRaceEntry.status === 'FINISHED' ? `P${myRaceEntry.finishPosition}` : escapeHtml(myRaceEntry.status)}
+              ${myRaceEntry.totalPoints > 0 ? ` · +${myRaceEntry.totalPoints} pts` : ''}
+            </strong>
           </div>
-          <h3 class="race-circuit-title">${escapeHtml(nextRound.circuit?.flag || '🏁')} ${escapeHtml(nextRound.circuit?.grandPrix || 'Etapa')}</h3>
-          <p class="race-circuit-sub">${escapeHtml(nextRound.circuit?.name || '')} · ${escapeHtml(formatDateBr(nextRound.raceDate))}</p>
-        </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:8px;border-top:1px solid var(--line-subtle)">
-          <span style="font-size:0.76rem;color:var(--text-muted)">Classificação + Corrida Principal</span>
-          <button type="button" class="btn btn-xs btn-secondary" data-action="jump-submit-round" data-round-id="${escapeHtml(nextRound.id)}">Registrar Etapa</button>
-        </div>
-      </article>
-    `
-    : `
-      <article class="race-spotlight-card">
-        <div>
-          <div class="race-spotlight-top">
-            <span class="section-kicker">PRÓXIMA CORRIDA</span>
-            <span class="round-status-badge status-upcoming">CALENDÁRIO</span>
-          </div>
-          <h3 class="race-circuit-title">Nenhuma etapa pendente</h3>
-          <p class="race-circuit-sub">Adicione e organize as pistas na aba Calendário para definir a sequência do campeonato.</p>
-        </div>
-        <div>
-          <button type="button" class="btn btn-xs btn-secondary" data-action="switch-tab" data-tab="calendar">Configurar Calendário</button>
+        ` : ''}
+        <div class="spotlight-footer">
+          <span class="spotlight-meta">${lastRound.result.date ? escapeHtml(formatDateBr(lastRound.result.date)) : ''}</span>
+          <button type="button" class="btn btn-xs btn-outline" data-action="open-round-detail" data-round-id="${escapeHtml(lastRound.id)}">
+            Ver completo
+          </button>
         </div>
       </article>
     `;
-
-  const lastRaceCard = lastCompletedRound
-    ? `
-      <article class="race-spotlight-card">
-        <div>
-          <div class="race-spotlight-top">
-            <span class="section-kicker" style="color:var(--emerald)">ÚLTIMA CORRIDA REALIZADA</span>
-            <span class="round-status-badge status-completed">ETAPA ${lastCompletedRound.roundNumber}</span>
-          </div>
-          <h3 class="race-circuit-title">${escapeHtml(lastCompletedRound.circuit?.flag || '🏁')} ${escapeHtml(lastCompletedRound.circuit?.grandPrix || 'Etapa')}</h3>
-          <p class="race-circuit-sub">
-            🏆 Vencedor: <strong>${escapeHtml(lastCompletedRound.result?.winnerDriver?.driverName || '—')}</strong>
-            ${lastCompletedRound.result?.poleDriver ? ` · Pole: ${escapeHtml(lastCompletedRound.result.poleDriver.driverCode)}` : ''}
-          </p>
+  } else {
+    lastCardHtml = `
+      <article class="spotlight-card spotlight-empty">
+        <div class="spotlight-top">
+          <span class="section-kicker" style="color:var(--text-muted)">ÚLTIMA PISTA</span>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:8px;border-top:1px solid var(--line-subtle)">
-          <span style="font-size:0.76rem;color:var(--text-muted)">${escapeHtml(formatDateBr(lastCompletedRound.raceDate))}</span>
-          <button type="button" class="btn btn-xs btn-outline" data-action="open-round-detail" data-round-id="${escapeHtml(lastCompletedRound.id)}">Ver Resultado</button>
-        </div>
-      </article>
-    `
-    : `
-      <article class="race-spotlight-card">
-        <div>
-          <div class="race-spotlight-top">
-            <span class="section-kicker" style="color:var(--text-muted)">ÚLTIMA CORRIDA REALIZADA</span>
-            <span class="round-status-badge status-upcoming">AGUARDANDO ESTREIA</span>
-          </div>
-          <h3 class="race-circuit-title">Temporada ainda sem corridas</h3>
-          <p class="race-circuit-sub">Assim que a 1ª etapa for registrada, o resumo oficial e o vencedor aparecerão aqui.</p>
-        </div>
-        ${!uiState.demoMode ? `<div><button type="button" class="btn btn-xs btn-ghost" data-action="enable-demo">Ver Exemplo em Modo Demo</button></div>` : ''}
+        <div class="spotlight-empty-text">Nenhuma corrida ainda</div>
       </article>
     `;
+  }
 
-  const rowsHtml = filteredStandings.length > 0
-    ? filteredStandings.map((row) => {
-        const isMe = Boolean(myDriverId && row.driverId === myDriverId);
-        return `
-          <div class="standings-row ${row.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(row.teamColor)}">
-            <div class="st-pos ${row.position <= 3 ? `top-${row.position}` : ''}">${row.position}</div>
-            <div class="st-driver-cell">
-              <span class="st-team-stripe"></span>
-              <div class="st-driver-info">
-                <div class="st-driver-line">
-                  <span>${escapeHtml(row.flag)}</span>
-                  <span class="st-driver-name">${escapeHtml(row.driverName)}</span>
-                  ${row.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(row.participantName)}</span>` : ''}
-                  ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
-                </div>
-                <div class="st-subline">
-                  <span>${escapeHtml(row.teamName)}</span>
-                  ${row.tieBreakNote ? `<span class="tiebreak-chip">• ${escapeHtml(row.tieBreakNote)}</span>` : ''}
+  // 3. Tabela do Campeonato (Pilotos | Construtores)
+  const standings = data.standings || [];
+  const constructors = data.constructorStandings || [];
+
+  const tableHtml = uiState.standingsTab === 'CONSTRUCTORS'
+    ? `
+      <div class="standings-card">
+        <div class="standings-header-row constructors-grid">
+          <div style="text-align:center">POS</div>
+          <div>EQUIPE</div>
+          <div style="text-align:right">VIT</div>
+          <div style="text-align:right">PÓD</div>
+          <div style="text-align:right">PTS</div>
+        </div>
+        ${constructors.map((team) => {
+          const isMyTeam = Boolean(myTeamId && team.teamId === myTeamId);
+          const driversText = (team.drivers || []).map((d) => d.displayName || d.driverName).join(' · ');
+          return `
+            <div class="standings-row constructors-grid ${isMyTeam ? 'is-me' : ''}" style="--team-color:${escapeHtml(team.teamColor)}">
+              <div class="st-pos ${team.position <= 3 ? `top-${team.position}` : ''}">${team.position}</div>
+              <div class="st-driver-cell">
+                <span class="st-team-stripe"></span>
+                <div class="st-driver-info">
+                  <div class="st-driver-line">
+                    <span class="st-driver-name">${escapeHtml(team.teamName)}</span>
+                    ${isMyTeam ? `<span class="me-badge">SUA EQUIPE</span>` : ''}
+                  </div>
+                  <div class="st-subline">${escapeHtml(driversText)}</div>
                 </div>
               </div>
+              <div class="st-num">${team.wins}</div>
+              <div class="st-num">${team.podiums}</div>
+              <div style="text-align:right">
+                <span class="st-pts-pill">${team.totalPoints}</span>
+              </div>
             </div>
-            <div class="desktop-only" style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(row.teamName)}</div>
-            <div class="st-num">${row.wins}</div>
-            <div class="st-num">${row.podiums}</div>
-            <div class="st-num desktop-only">${row.gapToLeader === 0 ? '—' : `-${row.gapToLeader}`}</div>
-            <div style="text-align:right">
-              <span class="st-pts-pill">${row.totalPoints}</span>
-            </div>
-          </div>
-        `;
-      }).join('')
+          `;
+        }).join('')}
+      </div>
+    `
     : `
-      <div class="empty-state" style="border:0">
-        <h3>Nenhum participante vinculado ainda</h3>
-        <p>Cadastre os participantes humanos e associe-os aos pilotos de 2025 para filtrar apenas os jogadores da liga.</p>
-        <button type="button" class="btn btn-sm btn-primary" data-action="open-league-modal">Cadastrar Participantes</button>
+      <div class="standings-card">
+        <div class="standings-header-row">
+          <div style="text-align:center">POS</div>
+          <div>PILOTO</div>
+          <div class="desktop-only">EQUIPE</div>
+          <div style="text-align:right">VIT</div>
+          <div style="text-align:right">PÓD</div>
+          <div class="desktop-only" style="text-align:right">DIF</div>
+          <div style="text-align:right">PTS</div>
+        </div>
+        ${standings.map((row) => {
+          const isMe = Boolean(myDriverId && row.driverId === myDriverId);
+          const primaryName = row.isParticipant ? (row.participantName || row.displayName) : row.driverName;
+          const secondaryInfo = row.isParticipant
+            ? `${row.teamName} · ${row.driverName}`
+            : row.teamName;
+          return `
+            <div class="standings-row ${row.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="--team-color:${escapeHtml(row.teamColor)}">
+              <div class="st-pos ${row.position <= 3 ? `top-${row.position}` : ''}">${row.position}</div>
+              <div class="st-driver-cell">
+                <span class="st-team-stripe"></span>
+                <div class="st-driver-info">
+                  <div class="st-driver-line">
+                    <span class="flag-cell">${escapeHtml(row.flag)}</span>
+                    <span class="st-driver-name">${escapeHtml(primaryName)}</span>
+                    ${row.isParticipant && !isMe ? `<span class="human-dot" title="Jogador humano"></span>` : ''}
+                    ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+                  </div>
+                  <div class="st-subline">
+                    <span>${escapeHtml(secondaryInfo)}</span>
+                    ${row.tieBreakNote ? `<span class="tiebreak-chip">• ${escapeHtml(row.tieBreakNote)}</span>` : ''}
+                  </div>
+                </div>
+              </div>
+              <div class="desktop-only" style="font-size:0.82rem;color:var(--text-secondary)">${escapeHtml(row.teamName)}</div>
+              <div class="st-num">${row.wins}</div>
+              <div class="st-num">${row.podiums}</div>
+              <div class="st-num desktop-only">${row.gapToLeader === 0 ? '—' : `-${row.gapToLeader}`}</div>
+              <div style="text-align:right">
+                <span class="st-pts-pill">${row.totalPoints}</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
       </div>
     `;
 
   container.innerHTML = `
-    ${connectionCallout}
-
-    <div class="champ-meta-strip">
-      <div class="meta-tile accent-red">
-        <span class="meta-label">Formato Oficial</span>
-        <span class="meta-value">Qualifying + Corrida</span>
-      </div>
-      <div class="meta-tile">
-        <span class="meta-label">Etapas Concluídas</span>
-        <span class="meta-value tabular">${completedRounds.length} / ${data.rounds.length}</span>
-      </div>
-      <div class="meta-tile">
-        <span class="meta-label">Participantes Humanos</span>
-        <span class="meta-value tabular">${data.participants.length} <small style="font-size:0.75rem;color:var(--text-muted);font-weight:600">de 20 vagas</small></span>
-      </div>
-      <div class="meta-tile">
-        <span class="meta-label">Critério de Desempate</span>
-        <span class="meta-value" style="font-size:0.92rem">Oficial FIA (Pts → 1º..20º)</span>
-      </div>
-    </div>
-
-    ${leaderHtml}
-
-    <div class="race-pulse-grid">
-      ${nextRaceCard}
-      ${lastRaceCard}
+    <div class="home-spotlight-grid">
+      ${nextCardHtml}
+      ${lastCardHtml}
     </div>
 
     <div class="section-header">
-      <div>
-        <span class="section-kicker">TEMPORADA ${escapeHtml(data.activeChampionship?.season || 2025)}</span>
-        <h2 class="section-title">Classificação Geral de Pilotos</h2>
-      </div>
-      <div class="segmented-control" role="tablist" aria-label="Filtro da classificação">
-        <button id="filterAllDriversBtn" type="button" class="seg-btn ${uiState.standingsFilter === 'ALL' ? 'active' : ''}" data-action="set-standings-filter" data-filter="ALL">
-          Todos os pilotos (20)
+      <h2 class="section-title">Classificação</h2>
+      <div class="segmented-control" role="tablist" aria-label="Alternar tabela">
+        <button type="button" class="seg-btn ${uiState.standingsTab === 'DRIVERS' ? 'active' : ''}" data-action="set-standings-tab" data-stab="DRIVERS">
+          Pilotos
         </button>
-        <button id="filterParticipantsBtn" type="button" class="seg-btn ${uiState.standingsFilter === 'PARTICIPANTS' ? 'active' : ''}" data-action="set-standings-filter" data-filter="PARTICIPANTS">
-          Apenas participantes (${data.participants.length})
+        <button type="button" class="seg-btn ${uiState.standingsTab === 'CONSTRUCTORS' ? 'active' : ''}" data-action="set-standings-tab" data-stab="CONSTRUCTORS">
+          Construtores
         </button>
       </div>
     </div>
 
-    <div class="standings-card">
-      <div class="standings-header-row">
-        <div style="text-align:center">POS</div>
-        <div>PILOTO / PARTICIPANTE</div>
-        <div class="desktop-only">EQUIPE</div>
-        <div style="text-align:right" title="Vitórias">VIT</div>
-        <div style="text-align:right" title="Pódios">PÓD</div>
-        <div class="desktop-only" style="text-align:right" title="Diferença para o líder">DIF</div>
-        <div style="text-align:right">PTS</div>
-      </div>
-      ${rowsHtml}
-    </div>
+    ${tableHtml}
   `;
 }
 
 /* ==========================================================================
-   2. TELA CALENDÁRIO — ETAPAS EDITÁVEIS E CONSULTA DE RESULTADOS
+   2. CALENDÁRIO
    ========================================================================== */
 function renderCalendarView() {
   const container = document.getElementById('view-calendar');
   const data = getActiveData();
-  const rounds = data.rounds || [];
-  const canEdit = !uiState.demoMode;
-  const showEditor = canEdit && (uiState.calendarEditMode || rounds.length === 0);
+  if (!data) {
+    container.innerHTML = '';
+    return;
+  }
 
-  const circuitOptions = data.circuits
-    .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.flag)} ${escapeHtml(c.grandPrix)} — ${escapeHtml(c.name)}</option>`)
-    .join('');
+  const rounds = data.rounds || [];
+  const showEditor = uiState.calendarEditMode || rounds.length === 0;
+  const circuitsList = data.circuits?.length ? data.circuits : CIRCUITS_CATALOG;
 
   const editorHtml = showEditor
     ? `
-      <form id="addRoundForm" class="calendar-editor-bar">
-        <span class="section-kicker">ORGANIZAÇÃO DE PISTAS</span>
-        <h3 style="margin:2px 0 10px;font-size:1rem">Adicionar pista ao calendário</h3>
+      <form id="addRoundForm" class="card calendar-editor-bar">
         <div class="form-row cols-3">
           <div class="field-group">
-            <label class="field-label" for="newRoundCircuitSelect">Circuito (Catálogo F1 25)</label>
+            <label class="field-label" for="newRoundCircuitSelect">Adicionar pista (27 oficiais F1 25)</label>
             <select id="newRoundCircuitSelect" name="circuitId" class="select-control" required>
-              ${circuitOptions}
+              ${circuitsList.map((c) => `
+                <option value="${escapeHtml(c.id)}">
+                  ${escapeHtml(c.flag)} ${escapeHtml(getCircuitLabel(c))}${c.isInverted ? ' [Invertida]' : ''}
+                </option>
+              `).join('')}
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label" for="newRoundDateInput">Data da Etapa (Opcional)</label>
+            <label class="field-label" for="newRoundDateInput">Data (opcional)</label>
             <input id="newRoundDateInput" name="raceDate" type="date" class="input-control">
           </div>
-          <button id="addRoundSubmitBtn" type="submit" class="btn btn-primary">+ Adicionar Etapa</button>
+          <button type="submit" class="btn btn-primary">+ Adicionar</button>
         </div>
       </form>
     `
@@ -620,106 +950,91 @@ function renderCalendarView() {
           return `
             <article class="round-card ${round.status === 'NEXT' ? 'round-next' : ''}">
               <div class="round-card-main">
-                <div style="display:flex;gap:12px;align-items:flex-start;min-width:0">
+                <div style="display:flex;gap:12px;align-items:center;min-width:0;flex:1">
                   <div class="round-num-box">
-                    <small>ETAPA</small>
+                    <small>ETP</small>
                     <strong>${String(round.roundNumber).padStart(2, '0')}</strong>
                   </div>
                   <div class="round-info">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px">
+                    <div class="round-meta-line">
                       <span class="round-status-badge ${st.cls}">${st.label}</span>
-                      <span style="font-size:0.76rem;color:var(--text-muted)">${escapeHtml(formatDateBr(round.raceDate))}</span>
-                      ${hasQualifyingOnly ? `<span class="pole-badge">GRID REGISTRADO</span>` : ''}
+                      ${round.circuit?.isInverted ? `<span class="inverted-chip">INVERTIDA</span>` : ''}
+                      ${hasQualifyingOnly ? `<span class="pole-badge">GRID</span>` : ''}
+                      ${round.raceDate ? `<span class="round-date-text">${escapeHtml(formatDateBr(round.raceDate))}</span>` : ''}
                     </div>
-                    <h3 class="round-gp-name">${escapeHtml(round.circuit?.flag || '🏁')} ${escapeHtml(round.circuit?.grandPrix || 'Etapa')}</h3>
-                    <p class="round-track-name">${escapeHtml(round.circuit?.name || '')} · ${escapeHtml(round.circuit?.country || '')}</p>
+                    <h3 class="round-gp-name">${escapeHtml(round.circuit?.flag || '🏁')} ${escapeHtml(getCircuitLabel(round.circuit))}</h3>
                   </div>
+                </div>
+
+                <div class="round-action-col">
+                  ${hasConfirmedRace ? `
+                    <button type="button" class="btn btn-xs btn-secondary" data-action="open-round-detail" data-round-id="${escapeHtml(round.id)}">
+                      Resultado
+                    </button>
+                  ` : `
+                    <button type="button" class="btn btn-xs btn-primary" data-action="jump-submit-round" data-round-id="${escapeHtml(round.id)}">
+                      Enviar
+                    </button>
+                  `}
                 </div>
               </div>
 
-              <div class="round-highlights">
-                ${hasConfirmedRace ? `
+              ${hasConfirmedRace ? `
+                <div class="round-highlights">
                   <div class="round-winners-strip">
-                    <span>🏆 1º: <strong>${escapeHtml(round.result.winnerDriver?.driverName || '—')}</strong></span>
-                    ${round.result.poleDriver ? `<span>⚡ Pole: <strong>${escapeHtml(round.result.poleDriver.driverName)}</strong></span>` : ''}
-                    ${round.result.fastestLapDriver ? `<span>⏱ VR: <strong>${escapeHtml(round.result.fastestLapDriver.driverName)}</strong></span>` : ''}
+                    <span>🏆 <strong>${escapeHtml(round.result.winnerDriver?.displayName || round.result.winnerDriver?.driverName || '—')}</strong></span>
+                    ${round.result.poleDriver ? `<span>⚡ ${escapeHtml(round.result.poleDriver.displayName || round.result.poleDriver.driverName)}</span>` : ''}
+                    ${round.result.fastestLapDriver ? `<span>⏱ ${escapeHtml(round.result.fastestLapDriver.displayName || round.result.fastestLapDriver.driverName)}</span>` : ''}
                   </div>
-                  <button type="button" class="btn btn-sm btn-secondary" data-action="open-round-detail" data-round-id="${escapeHtml(round.id)}">
-                    Ver Resultado Completo
-                  </button>
-                ` : `
-                  <div class="round-winners-strip">
-                    <span>Formato: Classificação (Qualifying) + Corrida Principal (Sem Sprint)</span>
-                  </div>
-                  <div style="display:flex;gap:8px;flex-wrap:wrap">
-                    ${hasQualifyingOnly ? `<button type="button" class="btn btn-xs btn-outline" data-action="open-round-detail" data-round-id="${escapeHtml(round.id)}">Ver Grid de Largada</button>` : ''}
-                    ${canEdit ? `<button type="button" class="btn btn-xs btn-primary" data-action="jump-submit-round" data-round-id="${escapeHtml(round.id)}">Registrar Resultado</button>` : ''}
-                  </div>
-                `}
+                </div>
+              ` : ''}
 
-                ${showEditor ? `
-                  <div class="round-edit-controls" style="width:100%;padding-top:8px;border-top:1px dashed var(--line-subtle)">
-                    <button type="button" class="btn btn-xs btn-outline" data-action="move-round" data-round-id="${escapeHtml(round.id)}" data-dir="-1" ${index === 0 ? 'disabled' : ''}>↑ Subir</button>
-                    <button type="button" class="btn btn-xs btn-outline" data-action="move-round" data-round-id="${escapeHtml(round.id)}" data-dir="1" ${index === rounds.length - 1 ? 'disabled' : ''}>↓ Descer</button>
-                    <input type="date" class="input-control" style="width:auto;padding:4px 8px;font-size:0.78rem" value="${escapeHtml(round.raceDate || '')}" data-action="change-round-date" data-round-id="${escapeHtml(round.id)}" aria-label="Alterar data da etapa ${round.roundNumber}">
-                    <button type="button" class="btn btn-xs btn-danger" data-action="remove-round" data-round-id="${escapeHtml(round.id)}" ${hasConfirmedRace ? 'title="Remova o resultado oficial antes de excluir a etapa"' : ''}>Remover</button>
-                  </div>
-                ` : ''}
-              </div>
+              ${showEditor ? `
+                <div class="round-edit-controls">
+                  <button type="button" class="btn btn-xs btn-outline" data-action="move-round" data-round-id="${escapeHtml(round.id)}" data-dir="-1" ${index === 0 ? 'disabled' : ''}>↑</button>
+                  <button type="button" class="btn btn-xs btn-outline" data-action="move-round" data-round-id="${escapeHtml(round.id)}" data-dir="1" ${index === rounds.length - 1 ? 'disabled' : ''}>↓</button>
+                  <input type="date" class="input-control date-inline-input" value="${escapeHtml(round.raceDate || '')}" data-action="change-round-date" data-round-id="${escapeHtml(round.id)}" aria-label="Data etapa ${round.roundNumber}">
+                  <button type="button" class="btn btn-xs btn-danger" data-action="remove-round" data-round-id="${escapeHtml(round.id)}">Remover</button>
+                </div>
+              ` : ''}
             </article>
           `;
         }).join('')}
       </div>`
-    : `
-      <div class="empty-state">
-        <h3>Calendário pronto para personalização</h3>
-        <p>Nenhuma ordem fixa foi imposta. Selecione os circuitos acima para montar o calendário na sequência escolhida pela sua liga.</p>
-      </div>
-    `;
+    : `<div class="empty-state"><h3>Calendário vazio</h3><p>Adicione pistas acima.</p></div>`;
 
   container.innerHTML = `
     <div class="section-header">
-      <div>
-        <span class="section-kicker">FORMATO EXCLUSIVO QUALIFYING + CORRIDA PRINCIPAL</span>
-        <h2 class="section-title">Calendário de Etapas (${rounds.length})</h2>
-      </div>
-      ${canEdit && rounds.length > 0 ? `
-        <button id="toggleCalendarEditBtn" type="button" class="btn btn-sm ${uiState.calendarEditMode ? 'btn-primary' : 'btn-secondary'}" data-action="toggle-calendar-edit">
-          ${uiState.calendarEditMode ? 'Concluir Edição' : 'Editar Ordem / Pistas'}
+      <h2 class="section-title">Calendário (${rounds.length})</h2>
+      ${rounds.length > 0 ? `
+        <button type="button" class="btn btn-sm ${uiState.calendarEditMode ? 'btn-primary' : 'btn-secondary'}" data-action="toggle-calendar-edit">
+          ${uiState.calendarEditMode ? 'Concluir' : 'Editar'}
         </button>
       ` : ''}
     </div>
-
     ${editorHtml}
     ${roundsHtml}
   `;
 }
 
 /* ==========================================================================
-   3. TELA ESTATÍSTICAS INDIVIDUAIS (EXCLUSIVO PARA PARTICIPANTES HUMANOS)
+   3. ESTATÍSTICAS INDIVIDUAIS
    ========================================================================== */
 function renderStatsView() {
   const container = document.getElementById('view-stats');
   const data = getActiveData();
-  const participants = data.participants || [];
+  if (!data) {
+    container.innerHTML = '';
+    return;
+  }
 
+  const participants = data.participants || [];
   if (participants.length === 0) {
     container.innerHTML = `
-      <div class="section-header">
-        <div>
-          <span class="section-kicker">TELEMETRIA INDIVIDUAL</span>
-          <h2 class="section-title">Estatísticas dos Participantes</h2>
-        </div>
-      </div>
+      <div class="section-header"><h2 class="section-title">Estatísticas</h2></div>
       <div class="empty-state">
-        <h3>Perfis exclusivos para participantes humanos</h3>
-        <p>
-          O banco de dados grava o grid completo de 20 carros, mas perfis estatísticos individuais são gerados exclusivamente para pilotos controlados por participantes humanos.
-        </p>
-        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap">
-          <button type="button" class="btn btn-primary" data-action="open-league-modal">Cadastrar Participantes</button>
-          ${!uiState.demoMode ? `<button type="button" class="btn btn-secondary" data-action="enable-demo">Ver Telemetria em Modo Demo</button>` : ''}
-        </div>
+        <h3>Nenhum jogador no grid ainda</h3>
+        <button type="button" class="btn btn-sm btn-primary" data-action="open-menu-modal">Escolher assento</button>
       </div>
     `;
     return;
@@ -740,7 +1055,6 @@ function renderStatsView() {
         : orderedParticipants[0].id;
   }
 
-  // Recomputa dinamicamente a partir das etapas confirmadas para suportar filtro instantâneo por circuito
   const confirmedResults = [];
   const confirmedPositions = [];
   for (const r of data.rounds) {
@@ -785,28 +1099,25 @@ function renderStatsView() {
 
   container.innerHTML = `
     <div class="section-header">
-      <div>
-        <span class="section-kicker">TELEMETRIA DERIVADA DO BANCO (APENAS HUMANOS)</span>
-        <h2 class="section-title">Estatísticas Individuais</h2>
-      </div>
-      <div style="min-width:240px">
-        <select id="statsCircuitFilterSelect" class="select-control" aria-label="Filtrar estatísticas por circuito">
-          <option value="" ${!uiState.selectedCircuitFilterId ? 'selected' : ''}>🏁 Campeonato Inteiro (Todas as pistas)</option>
+      <h2 class="section-title">Estatísticas</h2>
+      <div style="min-width:210px">
+        <select id="statsCircuitFilterSelect" class="select-control select-sm" aria-label="Filtrar por pista">
+          <option value="" ${!uiState.selectedCircuitFilterId ? 'selected' : ''}>Todas as pistas</option>
           ${orderedCircuitOptions.map((c) => `
             <option value="${escapeHtml(c.id)}" ${uiState.selectedCircuitFilterId === c.id ? 'selected' : ''}>
-              ${escapeHtml(c.flag)} ${escapeHtml(c.grandPrix)} — ${escapeHtml(c.name)}
+              ${escapeHtml(c.flag)} ${escapeHtml(getCircuitLabel(c))}
             </option>
           `).join('')}
         </select>
       </div>
     </div>
 
-    <!-- Seletor de Participantes Humanos (priorizando o perfil selecionado no dispositivo) -->
-    <div class="participant-pills" role="tablist" aria-label="Selecionar participante humano">
+    <div class="participant-pills" role="tablist">
       ${orderedParticipants.map((p) => {
         const d = p.driver || data.drivers.find((dr) => dr.id === p.driverId);
         const isSelected = p.id === uiState.selectedParticipantId;
         const isMe = Boolean(myParticipantId && p.id === myParticipantId);
+        const pName = p.photoName || p.name;
         return `
           <button
             type="button"
@@ -814,118 +1125,82 @@ function renderStatsView() {
             data-action="select-stats-participant"
             data-participant-id="${escapeHtml(p.id)}"
           >
-            <span style="width:4px;height:28px;border-radius:3px;background:${escapeHtml(d?.teamColor || '#888')}"></span>
+            <span class="pill-color-bar" style="background:${escapeHtml(d?.teamColor || '#888')}"></span>
             <div>
-              <div style="font-weight:800;font-size:0.88rem;display:flex;align-items:center;gap:5px">
-                <span>👤 ${escapeHtml(p.name)}</span>
+              <div class="pill-player-name">
+                <span>${escapeHtml(pName)}</span>
                 ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
               </div>
-              <div style="font-size:0.74rem;color:var(--text-secondary)">${escapeHtml(d?.flag || '')} ${escapeHtml(d?.name || p.driverId)}</div>
+              <div class="pill-team-name">${escapeHtml(d?.teamName || '')}</div>
             </div>
           </button>
         `;
       }).join('')}
     </div>
 
-    <!-- Cabeçalho do Perfil Selecionado -->
-    <div class="card" style="margin-bottom:14px;border-left:4px solid ${escapeHtml(teamColor)}">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+    <div class="card stats-hero-card" style="border-left:4px solid ${escapeHtml(teamColor)}">
+      <div class="card-row-between">
         <div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            <span class="participant-tag">👤 PARTICIPANTE: ${escapeHtml(profile.participant.name)}</span>
-            ${selectedIsMe ? `<span class="me-badge">SEU PERFIL</span>` : ''}
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h3 class="stats-player-title">${escapeHtml(profile.participant.photoName || profile.participant.name)}</h3>
+            ${selectedIsMe ? `<span class="me-badge">VOCÊ</span>` : ''}
           </div>
-          <h3 style="margin:6px 0 2px;font-size:1.28rem;font-weight:900">
-            ${escapeHtml(profile.driver.flag)} ${escapeHtml(profile.driver.name)}
-            <span class="tabular" style="color:var(--text-muted);font-size:0.95rem">#${profile.driver.carNumber}</span>
-          </h3>
           <div class="team-inline" style="--team-color:${escapeHtml(teamColor)}">
             <span class="team-dot"></span>
-            <span>${escapeHtml(profile.driver.teamName)}</span>
+            <span>${escapeHtml(profile.driver.teamName)} · ${escapeHtml(profile.driver.name)}</span>
           </div>
         </div>
-        <div style="text-align:right">
-          <span class="meta-label">ESCOPO SELECIONADO</span>
-          <strong style="font-size:0.96rem">
-            ${profile.selectedCircuit
-              ? `${escapeHtml(profile.selectedCircuit.flag)} ${escapeHtml(profile.selectedCircuit.grandPrix)}`
-              : 'Temporada Completa'}
-          </strong>
+        <div class="stats-total-pts tabular">
+          ${activeScope.totalPoints}<small>PTS</small>
         </div>
       </div>
     </div>
 
-    <!-- Grade de KPIs Obrigatórios -->
     <div class="kpi-grid">
       <div class="kpi-card">
-        <span class="kpi-label">Pontos Acumulados</span>
-        <span class="kpi-value">${activeScope.totalPoints}</span>
-        <span class="kpi-note">${activeScope.racesDisputed} corrida(s) disputada(s)</span>
+        <span class="kpi-label">Corridas</span>
+        <span class="kpi-value">${activeScope.racesDisputed}</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Vitórias</span>
         <span class="kpi-value">${activeScope.wins}</span>
-        <span class="kpi-note">${activeScope.winPercentage}% de aproveitamento</span>
+        <span class="kpi-note">${activeScope.winPercentage}%</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Pódios (Top 3)</span>
+        <span class="kpi-label">Pódios</span>
         <span class="kpi-value">${activeScope.podiums}</span>
-        <span class="kpi-note">${activeScope.podiumPercentage}% das corridas</span>
+        <span class="kpi-note">${activeScope.podiumPercentage}%</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Pole Positions</span>
+        <span class="kpi-label">Poles</span>
         <span class="kpi-value">${activeScope.polePositions}</span>
-        <span class="kpi-note">1º no Qualifying</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Posição Média</span>
+        <span class="kpi-label">Média</span>
         <span class="kpi-value">${activeScope.averageFinishPosition !== null ? `P${activeScope.averageFinishPosition}` : '—'}</span>
-        <span class="kpi-note">Apenas corridas FINISHED (${activeScope.racesFinished})</span>
       </div>
       <div class="kpi-card">
         <span class="kpi-label">Melhor / Pior</span>
         <span class="kpi-value">
-          ${activeScope.bestFinish !== null ? `P${activeScope.bestFinish}` : '—'}
-          <span style="color:var(--text-muted);font-weight:500"> / </span>
-          ${activeScope.worstFinish !== null ? `P${activeScope.worstFinish}` : '—'}
+          ${activeScope.bestFinish !== null ? `P${activeScope.bestFinish}` : '—'}<span class="kpi-sep">/</span>${activeScope.worstFinish !== null ? `P${activeScope.worstFinish}` : '—'}
         </span>
-        <span class="kpi-note">Entre chegadas concluídas</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Voltas Mais Rápidas</span>
+        <span class="kpi-label">Volta Rápida</span>
         <span class="kpi-value">${activeScope.fastestLaps}</span>
-        <span class="kpi-note">Inclui fora do Top 10 (exceto DSQ)</span>
       </div>
       <div class="kpi-card">
-        <span class="kpi-label">Abandonos / DSQ</span>
+        <span class="kpi-label">DNF / DSQ</span>
         <span class="kpi-value">${activeScope.dnfDsqCount}</span>
-        <span class="kpi-note">${activeScope.dnfCount} DNF · ${activeScope.dsqCount} DSQ${activeScope.dnsCount ? ` · ${activeScope.dnsCount} DNS` : ''}</span>
       </div>
     </div>
 
-    <!-- Gráfico 1: Distribuição de Posições (1º ao 20º) -->
     <div class="card">
-      <div class="section-header" style="margin-bottom:8px">
-        <div>
-          <span class="section-kicker">DISTRIBUIÇÃO DE CHEGADAS (FINISHED)</span>
-          <h3 style="margin:2px 0 0;font-size:1.04rem">Quantidade de vezes em cada posição (P1–P20)</h3>
-        </div>
-      </div>
-      <div class="telemetry-chart-wrap">
-        ${renderPositionDistributionSvg(activeScope.positionCounts, teamColor)}
-      </div>
-    </div>
-
-    <!-- Gráfico 2: Evolução de Desempenho por Etapa -->
-    <div class="card">
-      <div class="section-header" style="margin-bottom:8px">
-        <div>
-          <span class="section-kicker">CURVA DE TELEMETRIA</span>
-          <h3 style="margin:2px 0 0;font-size:1.04rem">Evolução de Desempenho</h3>
-        </div>
+      <div class="card-row-between" style="margin-bottom:8px">
+        <h3 class="card-subtitle">Evolução</h3>
         <div class="segmented-control">
-          <button type="button" class="seg-btn ${uiState.evolutionChartMode === 'points' ? 'active' : ''}" data-action="set-evolution-mode" data-mode="points">Pontos Acumulados</button>
-          <button type="button" class="seg-btn ${uiState.evolutionChartMode === 'position' ? 'active' : ''}" data-action="set-evolution-mode" data-mode="position">Posição de Chegada</button>
+          <button type="button" class="seg-btn ${uiState.evolutionChartMode === 'points' ? 'active' : ''}" data-action="set-evolution-mode" data-mode="points">Pontos</button>
+          <button type="button" class="seg-btn ${uiState.evolutionChartMode === 'position' ? 'active' : ''}" data-action="set-evolution-mode" data-mode="position">Posição</button>
         </div>
       </div>
       <div class="telemetry-chart-wrap">
@@ -945,171 +1220,93 @@ function renderStatsView() {
       </div>
     </div>
 
-    <!-- Lista Cronológica de Corridas do Piloto -->
     <div class="card">
-      <span class="section-kicker">REGISTRO CRONOLÓGICO</span>
-      <h3 style="margin:2px 0 10px;font-size:1.04rem">
-        ${profile.selectedCircuit ? `Histórico em ${escapeHtml(profile.selectedCircuit.circuitName)}` : 'Histórico de Corridas no Campeonato'}
-      </h3>
+      <h3 class="card-subtitle" style="margin-bottom:8px">Distribuição de chegadas</h3>
+      <div class="telemetry-chart-wrap">
+        ${renderPositionDistributionSvg(activeScope.positionCounts, teamColor)}
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="card-subtitle" style="margin-bottom:8px">Histórico</h3>
       ${activeHistory.length > 0 ? `
         <div>
           ${activeHistory.map((item) => `
             <div class="history-row">
-              <div class="round-num-box" style="width:40px;height:40px">
-                <small>ETP</small>
+              <div class="round-num-box" style="width:38px;height:38px">
+                <small>E</small>
                 <strong>${item.roundNumber}</strong>
               </div>
               <div style="min-width:0">
-                <div style="font-weight:800;font-size:0.92rem">
+                <div style="font-weight:700;font-size:0.9rem">
                   ${escapeHtml(item.flag)} ${escapeHtml(item.grandPrix)}
-                  ${item.qualifyingPosition === 1 ? `<span class="pole-badge" style="margin-left:4px">POLE</span>` : ''}
-                  ${item.fastestLap ? `<span class="fl-badge" style="margin-left:4px">⏱ VR${item.fastestLapPoints ? ' +1' : ''}</span>` : ''}
+                  ${item.qualifyingPosition === 1 ? `<span class="pole-badge">POLE</span>` : ''}
+                  ${item.fastestLap ? `<span class="fl-badge">VR</span>` : ''}
                 </div>
-                <div style="font-size:0.77rem;color:var(--text-secondary)">
-                  Largada: <strong>${item.qualifyingPosition ? `P${item.qualifyingPosition}` : '—'}</strong>
-                  · Chegada: <strong>${item.status === 'FINISHED' ? `P${item.finishPosition}` : item.status}</strong>
+                <div style="font-size:0.76rem;color:var(--text-secondary)">
+                  Grid ${item.qualifyingPosition ? `P${item.qualifyingPosition}` : '—'} → ${item.status === 'FINISHED' ? `P${item.finishPosition}` : item.status}
                   ${item.positionsDelta !== null && item.positionsDelta !== 0
-                    ? ` (<span class="${item.positionsDelta > 0 ? 'delta-up' : 'delta-down'}">${item.positionsDelta > 0 ? `▲ +${item.positionsDelta}` : `▼ ${item.positionsDelta}`}</span>)`
+                    ? ` <span class="${item.positionsDelta > 0 ? 'delta-up' : 'delta-down'}">${item.positionsDelta > 0 ? `+${item.positionsDelta}` : item.positionsDelta}</span>`
                     : ''}
                 </div>
               </div>
-              <div style="text-align:right">
-                <span class="status-chip st-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span>
-                <div class="tabular" style="font-weight:800;font-size:0.95rem;margin-top:2px">+${item.totalPoints} pts</div>
+              <div class="tabular" style="text-align:right;font-weight:800;font-size:0.92rem">
+                +${item.totalPoints}
               </div>
             </div>
           `).join('')}
         </div>
-      ` : `
-        <p style="margin:0;color:var(--text-muted);font-size:0.86rem">
-          Nenhuma corrida registrada para este participante ${profile.selectedCircuit ? 'neste circuito' : 'até o momento'}.
-        </p>
-      `}
+      ` : `<div class="inline-empty">Nenhuma corrida disputada.</div>`}
     </div>
   `;
 }
 
 /* ==========================================================================
-   4. TELA ENVIAR RESULTADO (GEMINI VISION + GRADE DE CONFERÊNCIA OFICIAL)
+   4. ENVIAR RESULTADO (ÁREA ÚNICA DE UPLOAD PARA 1 A 2 FOTOS + CONFERÊNCIA)
    ========================================================================== */
-function isOverwritingConfirmedSession(round, sessionMode) {
-  if (!round?.result) return false;
-  const status = round.result.processingStatus;
-  if (status === 'CONFIRMED') return true;
-  if (status === 'QUALIFYING_RECORDED' && String(sessionMode || 'FULL').toUpperCase() === 'QUALIFYING_ONLY') {
-    return true;
-  }
-  return false;
-}
-
 function renderSubmitView() {
   const container = document.getElementById('view-submit');
   const data = getActiveData();
-  syncManualRowsWithRound(false);
+  if (!data) {
+    container.innerHTML = '';
+    return;
+  }
 
+  syncManualRowsWithRound(false);
   const rounds = data.rounds || [];
   const driversMap = Object.fromEntries(data.drivers.map((d) => [d.id, d]));
+  const participantsByDriver = Object.fromEntries((data.participants || []).map((p) => [p.driverId, p]));
 
   if (rounds.length === 0) {
     container.innerHTML = `
-      <div class="section-header">
-        <div>
-          <span class="section-kicker">LEITURA POR IA &amp; CONFERÊNCIA</span>
-          <h2 class="section-title">Enviar Resultado da Etapa</h2>
-        </div>
-      </div>
+      <div class="section-header"><h2 class="section-title">Enviar resultado</h2></div>
       <div class="empty-state">
-        <h3>Cadastre uma etapa no Calendário primeiro</h3>
-        <p>Adicione pelo menos um circuito ao calendário do campeonato para vincular o envio de imagens ou o registro oficial da corrida.</p>
-        <button type="button" class="btn btn-primary" data-action="switch-tab" data-tab="calendar">Ir para Calendário</button>
+        <h3>Nenhuma etapa no calendário</h3>
+        <button type="button" class="btn btn-sm btn-primary" data-action="switch-tab" data-tab="calendar">Ir para Calendário</button>
       </div>
     `;
     return;
   }
 
-  const selectedCount = uiState.visionPhotos.filter(Boolean).length;
+  const photos = uiState.visionPhotos;
+  const canAddMore = photos.length < MAX_VISION_IMAGES && !uiState.visionAnalyzing && !uiState.visionCompressing;
   const reviewRowsCount = uiState.manualRows.filter((r) => r.needsReview).length;
   const selectedRound = rounds.find((r) => r.id === uiState.submitRoundId) || null;
   const willOverwriteConfirmed = isOverwritingConfirmedSession(selectedRound, uiState.manualSessionMode);
 
-  const slotsHtml = [0, 1].map((slotIdx) => {
-    const photo = uiState.visionPhotos[slotIdx];
-    const isCompressing = uiState.visionCompressingSlot === slotIdx;
-    const slotTitle = slotIdx === 0
-      ? 'Imagem 1 · Parte Superior do Grid (ex.: 1º ao 10º)'
-      : 'Imagem 2 · Parte Inferior do Grid (Opcional · ex.: 11º ao 20º)';
-
-    return `
-      <div class="upload-slot-card ${photo ? 'has-image' : ''}">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
-          <strong style="font-size:0.86rem">${slotTitle}</strong>
-          <span class="season-tag">
-            ${isCompressing
-              ? 'COMPRIMINDO...'
-              : photo
-                ? `${(photo.sizeBytes / 1024).toFixed(0)} KB · JPEG`
-                : `SLOT ${slotIdx + 1}/${MAX_VISION_IMAGES}`}
-          </span>
-        </div>
-
-        ${isCompressing ? `
-          <div class="upload-preview-frame" style="flex-direction:column;gap:8px;padding:14px;text-align:center">
-            <span class="vision-spinner"></span>
-            <span style="font-size:0.8rem;color:var(--text-secondary)">Otimizando imagem via canvas (máx. 1280px)...</span>
-          </div>
-        ` : photo ? `
-          <div class="upload-preview-frame">
-            <img src="${escapeHtml(photo.url)}" alt="Pré-visualização da captura ${slotIdx + 1}">
-          </div>
-          <div style="font-size:0.76rem;color:var(--text-secondary);display:flex;justify-content:space-between;gap:8px">
-            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(photo.name)}</span>
-            <span class="tabular" style="flex-shrink:0">${photo.width}×${photo.height}px</span>
-          </div>
-          <div class="upload-actions-row">
-            <label class="btn btn-xs btn-secondary" for="galleryInput-${slotIdx}">Substituir (Galeria)</label>
-            <label class="btn btn-xs btn-secondary" for="cameraInput-${slotIdx}">Nova Foto (Câmera)</label>
-            <button type="button" class="btn btn-xs btn-danger" data-action="remove-vision-photo" data-slot="${slotIdx}" ${uiState.visionAnalyzing ? 'disabled' : ''}>Remover</button>
-          </div>
-        ` : `
-          <div class="upload-preview-frame" style="flex-direction:column;gap:6px;padding:14px;text-align:center">
-            <span style="font-size:1.5rem">📸</span>
-            <span style="font-size:0.8rem;color:var(--text-muted)">Selecione ou fotografe a tela de resultados do F1 25</span>
-          </div>
-          <div class="upload-actions-row">
-            <label class="btn btn-sm btn-secondary" style="flex:1" for="galleryInput-${slotIdx}">Escolher da Galeria</label>
-            <label class="btn btn-sm btn-outline" style="flex:1" for="cameraInput-${slotIdx}">Usar Câmera</label>
-          </div>
-        `}
-
-        <input id="galleryInput-${slotIdx}" type="file" accept="image/*" class="hidden" data-vision-slot="${slotIdx}" ${uiState.visionAnalyzing ? 'disabled' : ''}>
-        <input id="cameraInput-${slotIdx}" type="file" accept="image/*" capture="environment" class="hidden" data-vision-slot="${slotIdx}" ${uiState.visionAnalyzing ? 'disabled' : ''}>
-      </div>
-    `;
-  }).join('');
-
   const visionSummaryHtml = uiState.visionSummary
     ? `
       <div class="vision-summary-box ${uiState.visionSummary.warnings?.length ? 'has-warnings' : ''}" style="margin-bottom:12px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-          <div>
-            <strong style="color:${uiState.visionSummary.warnings?.length ? 'var(--amber)' : 'var(--emerald)'};font-size:0.88rem">
-              ${uiState.visionSummary.warnings?.length ? '⚠️ Leitura concluída com itens para revisão' : '✓ Leitura por IA concluída com sucesso'}
-            </strong>
-            <div style="font-size:0.77rem;color:var(--text-secondary);margin-top:2px">
-              ${uiState.visionSummary.extractedCount}/20 pilotos extraídos · Modelo <span class="tabular">${escapeHtml(uiState.visionSummary.model)}</span> · Imagens descartadas da memória
-            </div>
-          </div>
+        <div class="card-row-between">
+          <strong style="color:${uiState.visionSummary.warnings?.length ? 'var(--amber)' : 'var(--emerald)'};font-size:0.86rem">
+            ${uiState.visionSummary.warnings?.length ? `⚠️ ${uiState.visionSummary.extractedCount}/20 lidos · Revise os alertas` : `✓ ${uiState.visionSummary.extractedCount}/20 lidos com sucesso`}
+          </strong>
           ${reviewRowsCount > 0 ? `
             <button type="button" class="btn btn-xs btn-outline" data-action="dismiss-all-row-warnings">
-              Marcar ${reviewRowsCount} alerta(s) como conferidos
+              Conferir (${reviewRowsCount})
             </button>
           ` : ''}
         </div>
-        ${uiState.visionSummary.generalNotes ? `
-          <p style="margin:6px 0 0;font-size:0.79rem;color:var(--text-secondary)">
-            Observação da IA: ${escapeHtml(uiState.visionSummary.generalNotes)}
-          </p>
-        ` : ''}
         ${uiState.visionSummary.warnings?.length ? `
           <ul class="vision-warnings-list">
             ${uiState.visionSummary.warnings.map((w) => `
@@ -1126,16 +1323,16 @@ function renderSubmitView() {
       <form id="manualResultForm" style="margin-top:14px">
         ${visionSummaryHtml}
 
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+        <div class="card-row-between" style="margin-bottom:10px">
           <div class="segmented-control">
             <button type="button" class="seg-btn ${uiState.manualSessionMode === 'FULL' ? 'active' : ''}" data-action="set-manual-mode" data-mode="FULL">
-              Classificação + Corrida Oficial
+              Corrida
             </button>
             <button type="button" class="seg-btn ${uiState.manualSessionMode === 'QUALIFYING_ONLY' ? 'active' : ''}" data-action="set-manual-mode" data-mode="QUALIFYING_ONLY">
-              Apenas Grid de Largada (Qualifying)
+              Classificação
             </button>
           </div>
-          <span style="font-size:0.78rem;color:var(--text-muted)">Use ↑/↓ para ajustar posições rapidamente no celular</span>
+          <span class="tabular" style="font-size:0.74rem;color:var(--text-muted)">20 pilotos</span>
         </div>
 
         <div class="manual-grid-list">
@@ -1148,7 +1345,7 @@ function renderSubmitView() {
                   status: row.status,
                   fastestLap: row.fastestLap
                 })
-              : { totalPoints: 0, fastestLapPoints: 0 };
+              : { totalPoints: 0 };
 
             const selectedDriver = driversMap[row.driverId];
             const rowHasWarning = Boolean(row.needsReview);
@@ -1160,17 +1357,20 @@ function renderSubmitView() {
               <div class="manual-grid-row ${rowHasWarning ? 'needs-review' : ''}" style="border-left:3px solid ${escapeHtml(selectedDriver?.teamColor || '#666')}">
                 <div class="pos-badge ${posNumber <= 3 ? `pos-${posNumber}` : ''}">${posNumber}º</div>
 
-                <select class="select-control" style="padding:7px 9px;font-size:0.84rem" data-manual-field="driverId" data-row-idx="${idx}" aria-label="Piloto na posição ${posNumber}">
-                  ${data.drivers.map((d) => `
-                    <option value="${escapeHtml(d.id)}" ${d.id === row.driverId ? 'selected' : ''}>
-                      ${escapeHtml(d.flag)} ${escapeHtml(d.name)} (${escapeHtml(d.teamName)})
-                    </option>
-                  `).join('')}
+                <select class="select-control select-sm" data-manual-field="driverId" data-row-idx="${idx}" aria-label="Posição ${posNumber}">
+                  ${data.drivers.map((d) => {
+                    const label = getDisplayDriverLabel(d.id, driversMap, participantsByDriver);
+                    return `
+                      <option value="${escapeHtml(d.id)}" ${d.id === row.driverId ? 'selected' : ''}>
+                        ${participantsByDriver[d.id] ? '👤 ' : ''}${escapeHtml(label)}
+                      </option>
+                    `;
+                  }).join('')}
                 </select>
 
                 <div class="row-move-btns">
-                  <button type="button" class="row-move-btn" data-action="move-manual-row" data-row-idx="${idx}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} title="Subir uma posição" aria-label="Subir piloto da posição ${posNumber}">↑</button>
-                  <button type="button" class="row-move-btn" data-action="move-manual-row" data-row-idx="${idx}" data-dir="1" ${idx === uiState.manualRows.length - 1 ? 'disabled' : ''} title="Descer uma posição" aria-label="Descer piloto da posição ${posNumber}">↓</button>
+                  <button type="button" class="row-move-btn" data-action="move-manual-row" data-row-idx="${idx}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} aria-label="Subir">↑</button>
+                  <button type="button" class="row-move-btn" data-action="move-manual-row" data-row-idx="${idx}" data-dir="1" ${idx === uiState.manualRows.length - 1 ? 'disabled' : ''} aria-label="Descer">↓</button>
                 </div>
 
                 <div class="manual-row-controls">
@@ -1179,173 +1379,163 @@ function renderSubmitView() {
                       type="number"
                       min="1"
                       max="20"
-                      placeholder="Largada (1-20)"
+                      placeholder="Grid"
                       value="${escapeHtml(row.qualifyingPosition ?? '')}"
-                      class="input-control tabular"
-                      style="padding:7px 8px;font-size:0.82rem"
+                      class="input-control input-sm tabular"
                       data-manual-field="qualifyingPosition"
                       data-row-idx="${idx}"
-                      aria-label="Posição de largada do ${posNumber}º colocado"
+                      aria-label="Grid ${posNumber}"
                     >
-                    <select class="select-control" style="padding:7px 8px;font-size:0.82rem" data-manual-field="status" data-row-idx="${idx}" aria-label="Status de chegada do ${posNumber}º colocado">
+                    <select class="select-control select-sm" data-manual-field="status" data-row-idx="${idx}" aria-label="Status ${posNumber}">
                       ${RACE_STATUSES.map((st) => `<option value="${st}" ${row.status === st ? 'selected' : ''}>${st}</option>`).join('')}
                     </select>
-                    <label style="display:inline-flex;align-items:center;gap:4px;font-size:0.76rem;cursor:pointer" title="Volta mais rápida da corrida">
+                    <label class="fl-check-label" title="Volta mais rápida">
                       <input type="checkbox" ${row.fastestLap ? 'checked' : ''} ${row.status === 'DSQ' ? 'disabled' : ''} data-manual-field="fastestLap" data-row-idx="${idx}">
-                      <span>⏱ VR</span>
+                      <span>VR</span>
                     </label>
-                    <div class="tabular" style="text-align:right;font-weight:800;font-size:0.86rem">
-                      ${previewCalc.totalPoints} pts
+                    <div class="tabular" style="text-align:right;font-weight:800;font-size:0.84rem">
+                      ${previewCalc.totalPoints}
                     </div>
                   ` : `
-                    <span style="grid-column:1/-1;font-size:0.76rem;color:var(--text-muted);display:flex;justify-content:space-between;align-items:center">
-                      <span>${posNumber === 1 ? '⚡ POLE POSITION (0 pts)' : `${posNumber}ª posição no grid de largada`}</span>
-                      ${row.aiExtracted ? `<span class="ai-meta-chip">IA ${Math.round((row.confidence || 1) * 100)}%${row.deduplicated ? ' · 2 fotos' : ''}</span>` : ''}
+                    <span style="grid-column:1/-1;font-size:0.75rem;color:var(--text-muted)">
+                      ${posNumber === 1 ? '⚡ Pole Position' : `${posNumber}º no grid`}
                     </span>
                   `}
                 </div>
 
                 ${rowHasWarning ? `
                   <div class="manual-row-note">
-                    <span>⚠️ ${escapeHtml(rowNotes || 'Revise o piloto e o status desta posição.')}</span>
-                    <button type="button" class="btn btn-xs btn-outline" data-action="dismiss-row-warning" data-row-idx="${idx}">✓ Conferido</button>
+                    <span>⚠️ ${escapeHtml(rowNotes || 'Conferir posição')}</span>
+                    <button type="button" class="btn btn-xs btn-outline" data-action="dismiss-row-warning" data-row-idx="${idx}">OK</button>
                   </div>
-                ` : (row.aiExtracted && row.deduplicated && uiState.manualSessionMode === 'FULL' ? `
-                  <div style="grid-column:1/-1;display:flex;justify-content:flex-end">
-                    <span class="ai-meta-chip">Deduplicado nas 2 fotos · ${Math.round((row.confidence || 1) * 100)}%</span>
-                  </div>
-                ` : '')}
+                ` : ''}
               </div>
             `;
           }).join('')}
         </div>
 
-        <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-          <div style="display:flex;flex-direction:column;gap:4px">
-            <span style="font-size:0.78rem;color:var(--text-secondary)">
-              ${reviewRowsCount > 0 ? `⚠️ ${reviewRowsCount} posição(ões) marcada(s) para revisão.` : '✓ Grade pronta para confirmação oficial.'}
-            </span>
-            ${willOverwriteConfirmed ? `
-              <span style="font-size:0.74rem;color:var(--amber)">
-                🔒 Esta etapa já possui resultado oficial confirmado. Sobrescrever exige PIN de organizador.
-              </span>
-            ` : ''}
-          </div>
-          <button type="submit" class="btn btn-primary" ${uiState.demoMode ? 'disabled title="Desative o Modo Demo para gravar no banco oficial"' : ''}>
-            ${willOverwriteConfirmed
-              ? (isAdminUnlocked() ? 'Sobrescrever Resultado Oficial' : '🔒 Sobrescrever Resultado (PIN)')
-              : 'Confirmar e Salvar Resultado Oficial'}
+        <div style="margin-top:14px;display:flex;justify-content:flex-end">
+          <button type="submit" class="btn btn-primary btn-lg" style="width:100%">
+            ${willOverwriteConfirmed ? 'Sobrescrever resultado oficial' : 'Salvar resultado oficial'}
           </button>
         </div>
       </form>
     `
     : '';
 
-  const submitterLabel = getEffectiveActorName(data.participants, data.drivers) || 'Não identificado';
-
   container.innerHTML = `
     <div class="section-header">
-      <div>
-        <span class="section-kicker">GEMINI VISION &amp; CONFERÊNCIA</span>
-        <h2 class="section-title">Enviar Resultado da Etapa</h2>
-      </div>
-      <button type="button" class="btn btn-xs btn-secondary" data-action="open-profile-modal">
-        Enviando como: <strong>${escapeHtml(submitterLabel)}</strong> · Trocar
-      </button>
+      <h2 class="section-title">Enviar resultado</h2>
     </div>
 
-    <!-- Seleção de Etapa e Captura por Imagem -->
     <div class="card">
-      <div class="form-row cols-3">
-        <div class="field-group">
-          <label class="field-label" for="submitRoundSelect">Etapa / Circuito do Campeonato</label>
+      <div class="submit-top-controls">
+        <div class="field-group" style="flex:1;min-width:190px">
+          <label class="field-label" for="submitRoundSelect">Etapa</label>
           <select id="submitRoundSelect" class="select-control" ${uiState.visionAnalyzing ? 'disabled' : ''}>
             ${rounds.map((r) => `
               <option value="${escapeHtml(r.id)}" ${r.id === uiState.submitRoundId ? 'selected' : ''}>
-                Etapa ${r.roundNumber} — ${escapeHtml(r.circuit?.flag || '🏁')} ${escapeHtml(r.circuit?.grandPrix || 'Etapa')} (${formatRoundStatus(r.status).label})
+                E${r.roundNumber} · ${escapeHtml(r.circuit?.flag || '🏁')} ${escapeHtml(getCircuitLabel(r.circuit))}
               </option>
             `).join('')}
           </select>
         </div>
+
         <div class="field-group">
-          <label class="field-label" for="submitScopeSelect">Sessão Capturada</label>
-          <select id="submitScopeSelect" class="select-control" ${uiState.visionAnalyzing ? 'disabled' : ''}>
-            ${VISION_CAPTURE_SCOPES.map((sc) => `
-              <option value="${escapeHtml(sc.id)}" ${sc.id === uiState.submitCaptureScope ? 'selected' : ''}>
-                ${escapeHtml(sc.label)}
-              </option>
-            `).join('')}
-          </select>
-        </div>
-        <div class="field-group">
-          <span class="field-label">Fotos Prontas</span>
-          <div class="input-control tabular" style="text-align:center;font-weight:800">
-            ${selectedCount} / ${MAX_VISION_IMAGES}
+          <span class="field-label">Sessão</span>
+          <div class="segmented-control">
+            <button type="button" class="seg-btn ${uiState.submitCaptureScope === 'RACE' ? 'active' : ''}" data-action="set-capture-scope" data-scope="RACE" ${uiState.visionAnalyzing ? 'disabled' : ''}>
+              Corrida
+            </button>
+            <button type="button" class="seg-btn ${uiState.submitCaptureScope === 'QUALIFYING' ? 'active' : ''}" data-action="set-capture-scope" data-scope="QUALIFYING" ${uiState.visionAnalyzing ? 'disabled' : ''}>
+              Classificação
+            </button>
           </div>
         </div>
       </div>
 
-      <!-- Slots para até 2 fotografias -->
-      <div class="upload-slots-grid">
-        ${slotsHtml}
+      <!-- Área Única de Upload (1 a 2 fotos) -->
+      <div class="unified-upload-zone ${photos.length > 0 ? 'has-photos' : ''}">
+        <div class="card-row-between" style="margin-bottom:10px">
+          <strong style="font-size:0.88rem">Fotos do resultado</strong>
+          <span class="season-tag tabular">${photos.length}/${MAX_VISION_IMAGES}</span>
+        </div>
+
+        ${photos.length > 0 ? `
+          <div class="unified-thumbs-row">
+            ${photos.map((photo, idx) => `
+              <div class="unified-thumb-card">
+                <img src="${escapeHtml(photo.url)}" alt="Foto ${idx + 1}">
+                <button
+                  type="button"
+                  class="thumb-remove-btn"
+                  data-action="remove-vision-photo"
+                  data-idx="${idx}"
+                  aria-label="Remover foto ${idx + 1}"
+                  ${uiState.visionAnalyzing ? 'disabled' : ''}
+                >✕</button>
+                <span class="thumb-meta tabular">${(photo.sizeBytes / 1024).toFixed(0)} KB</span>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        ${uiState.visionCompressing ? `
+          <div class="inline-loading-row">
+            <span class="vision-spinner"></span>
+            <span>Otimizando foto...</span>
+          </div>
+        ` : canAddMore ? `
+          <div class="upload-actions-row">
+            <label class="btn btn-sm btn-secondary" style="flex:1" for="unifiedGalleryInput">
+              🖼️ Galeria ${photos.length > 0 ? '(+1)' : '(1–2 fotos)'}
+            </label>
+            <label class="btn btn-sm btn-outline" style="flex:1" for="unifiedCameraInput">
+              📷 Câmera
+            </label>
+          </div>
+        ` : ''}
+
+        <input id="unifiedGalleryInput" type="file" accept="image/*" multiple class="hidden" ${!canAddMore ? 'disabled' : ''}>
+        <input id="unifiedCameraInput" type="file" accept="image/*" capture="environment" class="hidden" ${!canAddMore ? 'disabled' : ''}>
       </div>
 
       ${uiState.visionAnalyzing ? `
         <div class="vision-loading-panel" role="status" aria-live="polite">
           <span class="vision-spinner"></span>
-          <div>
-            <strong style="display:block;font-size:0.9rem;color:var(--text-primary)">Analisando imagens com IA...</strong>
-            <span style="font-size:0.79rem;color:var(--text-secondary)">
-              Reconhecendo pilotos de 2025, status de chegada, volta mais rápida e deduplicando posições no Gemini Vision.
-            </span>
-          </div>
+          <strong>Analisando fotos com IA...</strong>
         </div>
       ` : ''}
 
       ${uiState.visionError ? `
         <div class="vision-error-box" role="alert">
-          <strong style="display:block;margin-bottom:3px">Não foi possível concluir a leitura automática</strong>
           <span>${escapeHtml(uiState.visionError)}</span>
           ${uiState.visionErrorDetail ? `
-            <div class="tabular" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.12);font-size:0.74rem;color:rgba(254,202,202,0.85);word-break:break-word">
+            <div class="tabular" style="margin-top:6px;font-size:0.72rem;opacity:0.8;word-break:break-word">
               ${escapeHtml(uiState.visionErrorDetail)}
             </div>
           ` : ''}
         </div>
       ` : ''}
 
-      <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
-        <span style="font-size:0.77rem;color:var(--text-muted)">
-          Compressão automática JPEG (~1280px) no aparelho · Descarte imediato no servidor (sem salvar fotos).
-        </span>
+      <div style="margin-top:12px">
         <button
           id="analyzeVisionBtn"
           type="button"
-          class="btn btn-primary"
-          ${selectedCount === 0 || uiState.visionAnalyzing || uiState.visionCompressingSlot !== null || uiState.demoMode ? 'disabled' : ''}
-          ${uiState.demoMode ? 'title="Desative o Modo Demo para usar a leitura por IA no servidor oficial"' : ''}
+          class="btn btn-primary btn-lg"
+          style="width:100%"
+          ${photos.length === 0 || uiState.visionAnalyzing || uiState.visionCompressing ? 'disabled' : ''}
         >
-          ${uiState.visionAnalyzing
-            ? 'Analisando imagens com IA...'
-            : uiState.demoMode
-              ? 'IA disponível no Campeonato Oficial'
-              : 'Ler Resultado com IA (Gemini Vision)'}
+          ${uiState.visionAnalyzing ? 'Analisando...' : 'Analisar com IA'}
         </button>
       </div>
     </div>
 
-    <!-- Grade de Conferência e Lançamento Oficial no Banco SQLite -->
     <div id="conferenceSectionCard" class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-        <div>
-          <span class="section-kicker">CONFERÊNCIA HUMANA &amp; LANÇAMENTO OFICIAL</span>
-          <h3 style="margin:2px 0 0;font-size:1.05rem">Grade Editável da Etapa (20 Pilotos)</h3>
-          <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-secondary)">
-            Preenchida automaticamente pela leitura por IA ou disponível manualmente sem foto. Ao confirmar, atualiza o campeonato em tempo real.
-          </p>
-        </div>
-        <button type="button" class="btn btn-sm btn-secondary" data-action="toggle-manual-editor">
-          ${uiState.manualEditorOpen ? 'Recolher Grade' : 'Preencher / Editar Manualmente'}
+      <div class="card-row-between">
+        <h3 class="card-subtitle">Grade da etapa (20)</h3>
+        <button type="button" class="btn btn-xs btn-secondary" data-action="toggle-manual-editor">
+          ${uiState.manualEditorOpen ? 'Recolher' : 'Lançar manualmente'}
         </button>
       </div>
       ${manualGridHtml}
@@ -1354,8 +1544,157 @@ function renderSubmitView() {
 }
 
 /* ==========================================================================
-   MODAL 1: DETALHES DE ETAPA CONCLUÍDA (CORRIDA & QUALIFYING)
+   MODAIS (CONVITE, PERFIL/MENU, DETALHES DA ETAPA, CONFIRMAÇÃO DARK)
    ========================================================================== */
+function renderInviteModal() {
+  const backdrop = document.getElementById('inviteModalBackdrop');
+  if (!uiState.inviteModalOpen) {
+    backdrop.classList.add('hidden');
+    return;
+  }
+  backdrop.classList.remove('hidden');
+
+  const code = getActiveCode();
+  const inviteUrl = buildInviteUrl(code);
+  const body = document.getElementById('inviteModalBody');
+  body.innerHTML = `
+    <div class="invite-code-box">
+      <span class="field-label">CÓDIGO DO CAMPEONATO</span>
+      <div class="invite-code-display tabular">${escapeHtml(code)}</div>
+      <div class="invite-link-preview">${escapeHtml(inviteUrl)}</div>
+    </div>
+
+    <div class="invite-buttons-col">
+      <button type="button" class="btn btn-primary btn-lg" style="width:100%" data-action="copy-full-invite">
+        Copiar convite (código + link)
+      </button>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <button type="button" class="btn btn-sm btn-secondary" data-action="copy-invite-code">Copiar código</button>
+        <button type="button" class="btn btn-sm btn-secondary" data-action="copy-invite-link">Copiar link</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderMenuModal() {
+  const backdrop = document.getElementById('menuModalBackdrop');
+  if (!uiState.menuModalOpen) {
+    backdrop.classList.add('hidden');
+    return;
+  }
+  backdrop.classList.remove('hidden');
+
+  const data = getActiveData();
+  const code = getActiveCode();
+  const champ = data?.activeChampionship;
+  const profile = getUserProfile(data);
+  const participants = data?.participants || [];
+  const occupiedByDriver = new Map(participants.map((p) => [p.driverId, p]));
+
+  const body = document.getElementById('menuModalBody');
+  body.innerHTML = `
+    <!-- Seu Assento Atual -->
+    <div class="card">
+      <div class="card-row-between" style="margin-bottom:10px">
+        <h3 class="card-subtitle">Seu assento</h3>
+        <button type="button" class="btn btn-xs btn-secondary" data-action="open-invite-from-menu">
+          Convite #${escapeHtml(code)}
+        </button>
+      </div>
+
+      ${profile.mode === 'participant' && profile.participant ? `
+        <form id="updateMySeatForm" class="form-row">
+          <div class="field-group">
+            <label class="field-label" for="myPhotoNameInput">Nome exato nas fotos</label>
+            <input
+              id="myPhotoNameInput"
+              name="photoName"
+              maxlength="40"
+              class="input-control"
+              value="${escapeHtml(profile.participant.photoName || profile.participant.name)}"
+              required
+            >
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="myDriverSeatSelect">Piloto no grid</label>
+            <select id="myDriverSeatSelect" name="driverId" class="select-control">
+              ${(data?.drivers || DRIVERS_ENRICHED).map((d) => {
+                const holder = occupiedByDriver.get(d.id);
+                const isOther = holder && holder.id !== profile.participant.id;
+                return `
+                  <option value="${escapeHtml(d.id)}" ${d.id === profile.participant.driverId ? 'selected' : ''} ${isOther ? 'disabled' : ''}>
+                    ${escapeHtml(d.flag)} ${escapeHtml(d.name)} — ${escapeHtml(d.teamName)}${isOther ? ` (${holder.photoName || holder.name})` : ''}
+                  </option>
+                `;
+              }).join('')}
+            </select>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap">
+            <button type="button" class="btn btn-xs btn-ghost" data-action="switch-to-visitor">Virar Visitante</button>
+            <button type="submit" class="btn btn-sm btn-primary">Salvar assento</button>
+          </div>
+        </form>
+      ` : `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <span style="font-size:0.86rem;color:var(--text-secondary)">Modo Visitante (sem assento vinculado)</span>
+          <button type="button" class="btn btn-sm btn-primary" data-action="pick-seat-in-current">Escolher assento</button>
+        </div>
+      `}
+    </div>
+
+    <!-- Jogadores Humanos da Liga -->
+    ${participants.length > 0 ? `
+      <div class="card">
+        <h3 class="card-subtitle" style="margin-bottom:8px">Jogadores humanos (${participants.length}/20)</h3>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          ${participants.map((p) => {
+            const d = p.driver || data?.drivers?.find((dr) => dr.id === p.driverId);
+            const isMe = profile.mode === 'participant' && profile.participant?.id === p.id;
+            return `
+              <div class="menu-player-row" style="border-left-color:${escapeHtml(d?.teamColor || '#888')}">
+                <div style="min-width:0">
+                  <div style="font-weight:700;font-size:0.88rem;display:flex;align-items:center;gap:6px">
+                    <span>${escapeHtml(p.photoName || p.name)}</span>
+                    ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
+                  </div>
+                  <div style="font-size:0.75rem;color:var(--text-secondary)">${escapeHtml(d?.teamName || '')} · ${escapeHtml(d?.name || '')}</div>
+                </div>
+                <div style="display:flex;gap:6px">
+                  ${!isMe ? `<button type="button" class="btn btn-xs btn-secondary" data-action="switch-seat-to-existing" data-participant-id="${escapeHtml(p.id)}">Usar</button>` : ''}
+                  <button type="button" class="btn btn-xs btn-danger" data-action="remove-participant" data-participant-id="${escapeHtml(p.id)}">Remover</button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    ` : ''}
+
+    <!-- Nome do Campeonato -->
+    ${champ ? `
+      <div class="card">
+        <form id="renameChampionshipForm" class="form-row cols-2-btn">
+          <div class="field-group">
+            <label class="field-label" for="renameChampInput">Nome do campeonato</label>
+            <input id="renameChampInput" name="name" maxlength="64" class="input-control" value="${escapeHtml(champ.name)}" required>
+          </div>
+          <button type="submit" class="btn btn-sm btn-secondary">Salvar</button>
+        </form>
+      </div>
+    ` : ''}
+
+    <!-- Navegação / Ações da Liga -->
+    <div class="card" style="display:flex;flex-direction:column;gap:8px">
+      <button type="button" class="btn btn-secondary" style="width:100%" data-action="leave-to-entry">
+        Trocar de campeonato
+      </button>
+      <button type="button" class="btn btn-danger" style="width:100%" data-action="delete-championship">
+        Apagar campeonato
+      </button>
+    </div>
+  `;
+}
+
 function renderRoundDetailModal() {
   const backdrop = document.getElementById('roundModalBackdrop');
   if (!uiState.roundDetailModalId) {
@@ -1364,7 +1703,7 @@ function renderRoundDetailModal() {
   }
 
   const data = getActiveData();
-  const round = data.rounds.find((r) => r.id === uiState.roundDetailModalId);
+  const round = data?.rounds?.find((r) => r.id === uiState.roundDetailModalId);
   if (!round || !round.result) {
     uiState.roundDetailModalId = null;
     backdrop.classList.add('hidden');
@@ -1373,9 +1712,9 @@ function renderRoundDetailModal() {
 
   backdrop.classList.remove('hidden');
   document.getElementById('roundModalKicker').textContent =
-    `ETAPA ${round.roundNumber} · ${formatDateBr(round.raceDate).toUpperCase()}`;
+    `ETAPA ${round.roundNumber}${round.raceDate ? ` · ${formatDateBr(round.raceDate)}` : ''}`;
   document.getElementById('roundModalTitle').textContent =
-    `${round.circuit?.flag || '🏁'} ${round.circuit?.grandPrix || 'Etapa'}`;
+    `${round.circuit?.flag || '🏁'} ${getCircuitLabel(round.circuit)}`;
 
   const isQualOnly = round.result.processingStatus === 'QUALIFYING_RECORDED';
   const activeModalTab = isQualOnly ? 'QUALIFYING' : uiState.roundDetailTab;
@@ -1385,77 +1724,40 @@ function renderRoundDetailModal() {
   const qualifyingOrdered = [...positions]
     .filter((p) => p.qualifyingPosition !== null)
     .sort((a, b) => a.qualifyingPosition - b.qualifyingPosition);
-
   const raceOrdered = [...positions].sort((a, b) => a.finishPosition - b.finishPosition);
 
   const body = document.getElementById('roundModalBody');
   body.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px">
-      <div style="display:flex;flex-direction:column;gap:5px">
-        <div style="font-size:0.84rem;color:var(--text-secondary)">
-          ${escapeHtml(round.circuit?.name || '')} · ${escapeHtml(round.circuit?.country || '')}
-        </div>
-        ${round.result.submittedBy ? `
-          <div>
-            <span class="submitter-chip">📝 Enviado por: <strong>${escapeHtml(round.result.submittedBy)}</strong></span>
-          </div>
+    <div class="card-row-between" style="margin-bottom:12px">
+      <div class="segmented-control">
+        ${!isQualOnly ? `
+          <button type="button" class="seg-btn ${activeModalTab === 'RACE' ? 'active' : ''}" data-action="set-round-modal-tab" data-rtab="RACE">
+            Corrida
+          </button>
         ` : ''}
+        <button type="button" class="seg-btn ${activeModalTab === 'QUALIFYING' ? 'active' : ''}" data-action="set-round-modal-tab" data-rtab="QUALIFYING">
+          Grid (${qualifyingOrdered.length})
+        </button>
       </div>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <div class="segmented-control">
-          ${!isQualOnly ? `
-            <button type="button" class="seg-btn ${activeModalTab === 'RACE' ? 'active' : ''}" data-action="set-round-modal-tab" data-rtab="RACE">
-              Corrida Principal
-            </button>
-          ` : ''}
-          <button type="button" class="seg-btn ${activeModalTab === 'QUALIFYING' ? 'active' : ''}" data-action="set-round-modal-tab" data-rtab="QUALIFYING">
-            Grid / Qualifying (${qualifyingOrdered.length})
-          </button>
-        </div>
-        ${!uiState.demoMode ? `
-          <button type="button" class="btn btn-xs btn-outline" data-action="edit-round-result" data-round-id="${escapeHtml(round.id)}">
-            Editar Resultado
-          </button>
-          <button type="button" class="btn btn-xs btn-danger" data-action="delete-round-result" data-round-id="${escapeHtml(round.id)}">
-            Excluir Resultado
-          </button>
-        ` : ''}
+      <div style="display:flex;gap:6px">
+        <button type="button" class="btn btn-xs btn-outline" data-action="edit-round-result" data-round-id="${escapeHtml(round.id)}">Editar</button>
+        <button type="button" class="btn btn-xs btn-danger" data-action="delete-round-result" data-round-id="${escapeHtml(round.id)}">Apagar</button>
       </div>
     </div>
 
-    ${round.result.poleDriver || round.result.winnerDriver || round.result.fastestLapDriver ? `
-      <div class="champ-meta-strip" style="margin-bottom:14px">
-        ${round.result.winnerDriver ? `
-          <div class="meta-tile accent-red">
-            <span class="meta-label">Vencedor</span>
-            <span class="meta-value" style="font-size:0.95rem">${escapeHtml(round.result.winnerDriver.flag)} ${escapeHtml(round.result.winnerDriver.driverName)}</span>
-          </div>
-        ` : ''}
-        ${round.result.poleDriver ? `
-          <div class="meta-tile">
-            <span class="meta-label">Pole Position</span>
-            <span class="meta-value" style="font-size:0.95rem">${escapeHtml(round.result.poleDriver.flag)} ${escapeHtml(round.result.poleDriver.driverName)}</span>
-          </div>
-        ` : ''}
-        ${round.result.fastestLapDriver ? `
-          <div class="meta-tile">
-            <span class="meta-label">Volta Mais Rápida</span>
-            <span class="meta-value" style="font-size:0.95rem">
-              ${escapeHtml(round.result.fastestLapDriver.flag)} ${escapeHtml(round.result.fastestLapDriver.driverName)}
-              ${round.result.fastestLapDriver.fastestLapPoints ? ' (+1 pt)' : ' (0 pt extra)'}
-            </span>
-          </div>
-        ` : ''}
+    ${round.result.submittedBy ? `
+      <div style="margin-bottom:10px">
+        <span class="submitter-chip">Enviado por <strong>${escapeHtml(round.result.submittedBy)}</strong></span>
       </div>
     ` : ''}
 
     ${activeModalTab === 'RACE' ? `
       <div class="standings-card">
-        <div class="standings-header-row" style="grid-template-columns:38px minmax(0,1fr) 58px 66px 64px">
+        <div class="standings-header-row" style="grid-template-columns:36px minmax(0,1fr) 50px 58px 54px">
           <div style="text-align:center">POS</div>
           <div>PILOTO</div>
           <div style="text-align:right">GRID</div>
-          <div style="text-align:center">STATUS</div>
+          <div style="text-align:center">ST</div>
           <div style="text-align:right">PTS</div>
         </div>
         ${raceOrdered.map((p) => {
@@ -1465,18 +1767,16 @@ function renderRoundDetailModal() {
               ? p.qualifyingPosition - p.finishPosition
               : null;
           return `
-            <div class="standings-row ${p.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="grid-template-columns:38px minmax(0,1fr) 58px 66px 64px;--team-color:${escapeHtml(p.teamColor)}">
+            <div class="standings-row ${p.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="grid-template-columns:36px minmax(0,1fr) 50px 58px 54px;--team-color:${escapeHtml(p.teamColor)}">
               <div class="st-pos ${p.finishPosition <= 3 && p.status === 'FINISHED' ? `top-${p.finishPosition}` : ''}">${p.finishPosition}</div>
               <div class="st-driver-cell">
                 <span class="st-team-stripe"></span>
                 <div class="st-driver-info">
                   <div class="st-driver-line">
-                    <span>${escapeHtml(p.flag)}</span>
-                    <span class="st-driver-name">${escapeHtml(p.driverName)}</span>
-                    ${p.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(p.participantName)}</span>` : ''}
+                    <span class="st-driver-name">${escapeHtml(p.displayName || p.driverName)}</span>
                     ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
                     ${p.qualifyingPosition === 1 ? `<span class="pole-badge">POLE</span>` : ''}
-                    ${p.fastestLap ? `<span class="fl-badge">⏱ VR${p.fastestLapPoints ? ' +1' : ''}</span>` : ''}
+                    ${p.fastestLap ? `<span class="fl-badge">VR</span>` : ''}
                   </div>
                   <div class="st-subline">${escapeHtml(p.teamName)}</div>
                 </div>
@@ -1497,429 +1797,37 @@ function renderRoundDetailModal() {
       </div>
     ` : `
       <div class="standings-card">
-        <div class="standings-header-row" style="grid-template-columns:44px minmax(0,1fr) 90px">
+        <div class="standings-header-row" style="grid-template-columns:42px minmax(0,1fr) 70px">
           <div style="text-align:center">GRID</div>
-          <div>PILOTO / EQUIPE</div>
-          <div style="text-align:right">DESTAQUE</div>
+          <div>PILOTO</div>
+          <div style="text-align:right"></div>
         </div>
         ${qualifyingOrdered.length > 0 ? qualifyingOrdered.map((p) => {
           const isMe = Boolean(myDriverId && p.driverId === myDriverId);
           return `
-            <div class="standings-row ${p.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="grid-template-columns:44px minmax(0,1fr) 90px;--team-color:${escapeHtml(p.teamColor)}">
+            <div class="standings-row ${p.isParticipant ? 'is-human' : ''} ${isMe ? 'is-me' : ''}" style="grid-template-columns:42px minmax(0,1fr) 70px;--team-color:${escapeHtml(p.teamColor)}">
               <div class="st-pos ${p.qualifyingPosition === 1 ? 'top-1' : ''}">P${p.qualifyingPosition}</div>
               <div class="st-driver-cell">
                 <span class="st-team-stripe"></span>
                 <div class="st-driver-info">
                   <div class="st-driver-line">
-                    <span>${escapeHtml(p.flag)}</span>
-                    <span class="st-driver-name">${escapeHtml(p.driverName)}</span>
-                    ${p.isParticipant ? `<span class="participant-tag">👤 ${escapeHtml(p.participantName)}</span>` : ''}
+                    <span class="st-driver-name">${escapeHtml(p.displayName || p.driverName)}</span>
                     ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
                   </div>
                   <div class="st-subline">${escapeHtml(p.teamName)}</div>
                 </div>
               </div>
               <div style="text-align:right">
-                ${p.qualifyingPosition === 1 ? `<span class="pole-badge">POLE POSITION</span>` : '<span style="font-size:0.75rem;color:var(--text-muted)">0 pts</span>'}
+                ${p.qualifyingPosition === 1 ? `<span class="pole-badge">POLE</span>` : ''}
               </div>
             </div>
           `;
-        }).join('') : `
-          <div class="empty-state" style="border:0">
-            <p>O grid de classificação não foi informado separadamente para esta etapa.</p>
-          </div>
-        `}
+        }).join('') : `<div class="inline-empty" style="padding:18px">Grid não informado.</div>`}
       </div>
     `}
   `;
 }
 
-/* ==========================================================================
-   MODAL 2: GESTÃO DO CAMPEONATO, PARTICIPANTES HUMANOS E SERVIDOR
-   ========================================================================== */
-function renderLeagueModal() {
-  const backdrop = document.getElementById('leagueModalBackdrop');
-  if (!uiState.leagueModalOpen) {
-    backdrop.classList.add('hidden');
-    return;
-  }
-  backdrop.classList.remove('hidden');
-
-  const data = getActiveData();
-  const champ = data.activeChampionship;
-  const occupiedDrivers = new Map(data.participants.map((p) => [p.driverId, p]));
-  const adminUnlocked = isAdminUnlocked();
-  const profile = getUserProfile(data);
-  const defaultServerHint = isNativeAndroidRuntime()
-    ? PRODUCTION_API_URL
-    : (typeof window !== 'undefined' ? window.location.origin : PRODUCTION_API_URL);
-
-  const body = document.getElementById('leagueModalBody');
-  body.innerHTML = `
-    ${uiState.demoMode ? `
-      <div class="pipeline-box" style="margin-bottom:14px;border-left-color:var(--amber)">
-        <strong style="color:var(--amber)">Modo Demonstração Ativo</strong>
-        <p style="margin:3px 0 8px">Desative o Modo Demo para cadastrar participantes e gerenciar o campeonato oficial no banco compartilhado.</p>
-        <button type="button" class="btn btn-xs btn-secondary" data-action="disable-demo">Voltar ao Campeonato Oficial</button>
-      </div>
-    ` : `
-      <div class="organizer-status-card ${adminUnlocked ? 'unlocked' : ''}">
-        <div>
-          <span class="section-kicker" style="color:${adminUnlocked ? 'var(--emerald)' : 'var(--amber)'}">
-            ${adminUnlocked ? 'MODO ORGANIZADOR DESTRAVADO' : 'PROTEÇÃO POR PIN DE ORGANIZADOR'}
-          </span>
-          <div style="font-size:0.84rem;color:var(--text-secondary);margin-top:2px">
-            ${adminUnlocked
-              ? 'Ações administrativas da liga, calendário e correções oficiais estão liberadas neste dispositivo.'
-              : 'Alterar vagas de pilotos, editar o calendário ou sobrescrever resultados confirmados exige o PIN de organizador.'}
-          </div>
-        </div>
-        ${adminUnlocked ? `
-          <button type="button" class="btn btn-xs btn-outline" data-action="lock-organizer">🔒 Travar / Sair</button>
-        ` : `
-          <button type="button" class="btn btn-xs btn-primary" data-action="unlock-organizer">🔓 Destravar com PIN</button>
-        `}
-      </div>
-    `}
-
-    <!-- Vínculo de Participantes Humanos aos 20 Pilotos de 2025 -->
-    <div class="card">
-      <span class="section-kicker">GRID TEMPORADA 2025</span>
-      <h3 style="margin:2px 0 8px;font-size:1.02rem">Participantes Humanos (${data.participants.length}/20)</h3>
-
-      ${!uiState.demoMode ? `
-        <form id="addParticipantForm" class="form-row cols-3" style="margin-bottom:14px">
-          <div class="field-group">
-            <label class="field-label" for="participantNameInput">Nome do Participante</label>
-            <input id="participantNameInput" name="name" maxlength="40" placeholder="Ex.: Lucas" class="input-control" required>
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="participantDriverSelect">Piloto Associado (2025)</label>
-            <select id="participantDriverSelect" name="driverId" class="select-control" required>
-              ${data.drivers.map((d) => {
-                const holder = occupiedDrivers.get(d.id);
-                return `
-                  <option value="${escapeHtml(d.id)}" ${holder ? 'disabled' : ''}>
-                    ${escapeHtml(d.flag)} ${escapeHtml(d.name)} — ${escapeHtml(d.teamName)}${holder ? ` (Ocupado: ${holder.name})` : ''}
-                  </option>
-                `;
-              }).join('')}
-            </select>
-          </div>
-          <button type="submit" class="btn btn-primary">${adminUnlocked ? 'Vincular' : '🔒 Vincular'}</button>
-        </form>
-      ` : ''}
-
-      ${data.participants.length > 0 ? `
-        <div style="display:flex;flex-direction:column;gap:8px">
-          ${data.participants.map((p) => {
-            const d = p.driver || data.drivers.find((dr) => dr.id === p.driverId);
-            const isMe = profile.mode === 'participant' && profile.participant?.id === p.id;
-            return `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;background:var(--surface-2);border-radius:var(--radius-sm);border-left:3px solid ${escapeHtml(d?.teamColor || '#888')}">
-                <div>
-                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <strong style="font-size:0.9rem">👤 ${escapeHtml(p.name)}</strong>
-                    ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
-                  </div>
-                  <div style="font-size:0.78rem;color:var(--text-secondary)">
-                    ${escapeHtml(d?.flag || '')} ${escapeHtml(d?.name || p.driverId)} · ${escapeHtml(d?.teamName || '')}
-                  </div>
-                </div>
-                ${!uiState.demoMode ? `
-                  <button type="button" class="btn btn-xs btn-danger" data-action="remove-participant" data-participant-id="${escapeHtml(p.id)}">
-                    Liberar Vaga
-                  </button>
-                ` : ''}
-              </div>
-            `;
-          }).join('')}
-        </div>
-      ` : `
-        <p style="margin:0;font-size:0.83rem;color:var(--text-muted)">Nenhum participante cadastrado ainda neste campeonato.</p>
-      `}
-    </div>
-
-    <!-- Dados do Campeonato e Alternância / Novo Campeonato -->
-    ${!uiState.demoMode ? `
-      <div class="card">
-        <span class="section-kicker">GESTÃO DO CAMPEONATO</span>
-        <h3 style="margin:2px 0 10px;font-size:1.02rem">Identificação e Status</h3>
-
-        ${data.championships.length > 1 ? `
-          <div class="field-group" style="margin-bottom:12px">
-            <label class="field-label" for="switchChampionshipSelect">Campeonato Ativo</label>
-            <select id="switchChampionshipSelect" class="select-control">
-              ${data.championships.map((c) => `
-                <option value="${escapeHtml(c.id)}" ${c.id === champ?.id ? 'selected' : ''}>
-                  ${escapeHtml(c.name)} (${c.season} · ${formatChampStatus(c.status)})
-                </option>
-              `).join('')}
-            </select>
-          </div>
-        ` : ''}
-
-        <form id="updateChampionshipForm" class="form-row cols-3" style="margin-bottom:14px">
-          <div class="field-group">
-            <label class="field-label" for="champNameInput">Nome do Campeonato</label>
-            <input id="champNameInput" name="name" maxlength="64" value="${escapeHtml(champ?.name || 'Campeonato F1 25')}" class="input-control" required>
-          </div>
-          <div class="field-group">
-            <label class="field-label" for="champStatusSelect">Status</label>
-            <select id="champStatusSelect" name="status" class="select-control">
-              <option value="ACTIVE" ${champ?.status === 'ACTIVE' ? 'selected' : ''}>Em andamento</option>
-              <option value="PLANNED" ${champ?.status === 'PLANNED' ? 'selected' : ''}>Planejado</option>
-              <option value="FINISHED" ${champ?.status === 'FINISHED' ? 'selected' : ''}>Encerrado</option>
-            </select>
-          </div>
-          <button type="submit" class="btn btn-secondary">${adminUnlocked ? 'Salvar' : '🔒 Salvar'}</button>
-        </form>
-
-        <details>
-          <summary style="font-size:0.84rem;font-weight:700;color:var(--text-secondary);cursor:pointer">+ Criar novo campeonato</summary>
-          <form id="createChampionshipForm" class="form-row cols-3" style="margin-top:10px">
-            <div class="field-group">
-              <label class="field-label" for="newChampNameInput">Nome</label>
-              <input id="newChampNameInput" name="name" maxlength="64" placeholder="Ex.: Liga F1 25 — 2º Semestre" class="input-control" required>
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="newChampSeasonInput">Temporada</label>
-              <input id="newChampSeasonInput" name="season" type="number" min="2020" max="2035" value="2025" class="input-control" required>
-            </div>
-            <button type="submit" class="btn btn-primary">${adminUnlocked ? 'Criar' : '🔒 Criar'}</button>
-          </form>
-        </details>
-      </div>
-    ` : ''}
-
-    <!-- Conexão em Tempo Real (Cloudflare Worker / Perfil Local) -->
-    <div class="card">
-      <span class="section-kicker">SINCRONIZAÇÃO CLOUDFLARE WORKERS + WEBSOCKET</span>
-      <h3 style="margin:2px 0 8px;font-size:1.02rem">Perfil Local e Conexão</h3>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 11px;background:var(--surface-2);border-radius:var(--radius-sm);margin-bottom:12px">
-        <div style="font-size:0.83rem">
-          <span style="color:var(--text-muted)">Perfil selecionado:</span>
-          <strong>
-            ${profile.mode === 'participant' && profile.participant
-              ? `${escapeHtml(profile.participant.name)} (${escapeHtml(profile.driver?.name || profile.participant.driverId)})`
-              : profile.mode === 'visitor'
-                ? 'Visitante / Espectador'
-                : 'Ainda não definido'}
-          </strong>
-        </div>
-        <button type="button" class="btn btn-xs btn-secondary" data-action="open-profile-modal">Trocar Perfil</button>
-      </div>
-
-      <form id="connectionConfigForm" class="form-row">
-        <div class="field-group">
-          <label class="field-label" for="actorLabelInput">Apelido alternativo (usado apenas se estiver como Visitante)</label>
-          <input id="actorLabelInput" name="actorLabel" maxlength="40" value="${escapeHtml(getClientActorLabel())}" placeholder="Ex.: Visitante" class="input-control">
-        </div>
-        <div class="field-group">
-          <label class="field-label" for="serverUrlOverrideInput">
-            Sobrescrever URL do Worker (opcional · padrão atual: ${escapeHtml(defaultServerHint)})
-          </label>
-          <input id="serverUrlOverrideInput" name="serverUrl" type="url" value="${escapeHtml(getServerBaseUrlOverride())}" placeholder="${escapeHtml(defaultServerHint)}" class="input-control">
-        </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px">
-          <button type="submit" class="btn btn-sm btn-secondary">Salvar e Reconectar</button>
-        </div>
-      </form>
-    </div>
-  `;
-}
-
-/* ==========================================================================
-   MODAL 3: SELEÇÃO DE PERFIL DO PARTICIPANTE (LOCALSTORAGE)
-   ========================================================================== */
-function renderProfileModal() {
-  const backdrop = document.getElementById('profileModalBackdrop');
-  if (!uiState.profileModalOpen) {
-    backdrop.classList.add('hidden');
-    return;
-  }
-  backdrop.classList.remove('hidden');
-
-  const data = getActiveData();
-  const participants = data.participants || [];
-  const currentProfile = getUserProfile(data);
-
-  const body = document.getElementById('profileModalBody');
-  body.innerHTML = `
-    <p style="margin:0 0 12px;font-size:0.84rem;color:var(--text-secondary)">
-      Escolha seu perfil de piloto na liga para destacar sua posição na classificação, priorizar suas estatísticas e identificar quem registrou novos resultados. Salvo apenas neste dispositivo.
-    </p>
-
-    <div class="profile-option-list">
-      ${participants.map((p) => {
-        const d = p.driver || data.drivers.find((dr) => dr.id === p.driverId);
-        const isActive = currentProfile.mode === 'participant' && currentProfile.participant?.id === p.id;
-        return `
-          <button
-            type="button"
-            class="profile-option-card ${isActive ? 'active' : ''}"
-            style="--team-color:${escapeHtml(d?.teamColor || '#00D2BE')}"
-            data-action="choose-profile-participant"
-            data-participant-id="${escapeHtml(p.id)}"
-          >
-            <div style="min-width:0">
-              <div style="font-weight:800;font-size:0.95rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                <span>👤 ${escapeHtml(p.name)}</span>
-                ${isActive ? `<span class="me-badge">ATIVO</span>` : ''}
-              </div>
-              <div style="font-size:0.79rem;color:var(--text-secondary);margin-top:2px">
-                ${escapeHtml(d?.flag || '')} ${escapeHtml(d?.name || p.driverId)} · ${escapeHtml(d?.teamName || '')}
-              </div>
-            </div>
-            <span class="tabular" style="font-size:0.8rem;color:var(--text-muted);font-weight:700">
-              #${escapeHtml(d?.carNumber || '—')}
-            </span>
-          </button>
-        `;
-      }).join('')}
-
-      ${participants.length === 0 ? `
-        <div class="modal-alert-info" style="margin-top:0;margin-bottom:4px">
-          Nenhum participante humano cadastrado ainda neste campeonato. Você pode acessar como Visitante agora ou cadastrar participantes em <strong>Pilotos &amp; Liga</strong>.
-        </div>
-      ` : ''}
-
-      <button
-        type="button"
-        class="profile-option-card ${currentProfile.mode === 'visitor' ? 'active' : ''}"
-        style="--team-color:#7B8396"
-        data-action="choose-profile-visitor"
-      >
-        <div>
-          <div style="font-weight:800;font-size:0.95rem;display:flex;align-items:center;gap:6px">
-            <span>👁 Visitante / Espectador</span>
-            ${currentProfile.mode === 'visitor' ? `<span class="me-badge">ATIVO</span>` : ''}
-          </div>
-          <div style="font-size:0.79rem;color:var(--text-secondary);margin-top:2px">
-            Acompanhar classificação, calendário e telemetria sem vincular a um piloto.
-          </div>
-        </div>
-      </button>
-    </div>
-  `;
-}
-
-/* ==========================================================================
-   MODAL 4: PIN DE ORGANIZADOR (CUSTOMIZADO DARK — SEM window.prompt/alert)
-   ========================================================================== */
-function renderAdminPinModal() {
-  const backdrop = document.getElementById('adminPinModalBackdrop');
-  const modal = uiState.adminPinModal;
-  if (!modal.open) {
-    backdrop.classList.add('hidden');
-    return;
-  }
-  backdrop.classList.remove('hidden');
-
-  const body = document.getElementById('adminPinModalBody');
-  const existingInput = document.getElementById('adminPinInput');
-  const currentVal = existingInput ? existingInput.value : '';
-
-  body.innerHTML = `
-    <p style="margin:0 0 12px;font-size:0.85rem;color:var(--text-secondary)">
-      ${escapeHtml(modal.reason || 'Informe o PIN de organizador para liberar ações administrativas neste dispositivo.')}
-    </p>
-
-    <form id="adminPinForm">
-      <div class="field-group">
-        <label class="field-label" for="adminPinInput">PIN de Organizador</label>
-        <div class="pin-input-wrap">
-          <input
-            id="adminPinInput"
-            name="pin"
-            type="${modal.showPin ? 'text' : 'password'}"
-            inputmode="numeric"
-            autocomplete="off"
-            spellcheck="false"
-            maxlength="64"
-            placeholder="Digite o PIN..."
-            class="input-control pin-input"
-            value="${escapeHtml(currentVal)}"
-            ${modal.busy ? 'disabled' : ''}
-            required
-          >
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            data-action="toggle-pin-visibility"
-            ${modal.busy ? 'disabled' : ''}
-          >
-            ${modal.showPin ? 'Ocultar' : 'Mostrar'}
-          </button>
-        </div>
-      </div>
-
-      ${modal.error ? `
-        <div class="modal-alert-error" role="alert">
-          ${escapeHtml(modal.error)}
-        </div>
-      ` : ''}
-
-      <div class="modal-actions-row">
-        <button type="button" class="btn btn-sm btn-ghost" data-action="cancel-admin-pin" ${modal.busy ? 'disabled' : ''}>
-          Cancelar
-        </button>
-        <button type="submit" class="btn btn-sm btn-primary" ${modal.busy ? 'disabled' : ''}>
-          ${modal.busy ? 'Validando PIN...' : 'Destravar Modo Organizador'}
-        </button>
-      </div>
-    </form>
-  `;
-
-  if (!modal.busy) {
-    requestAnimationFrame(() => {
-      const input = document.getElementById('adminPinInput');
-      if (input) input.focus();
-    });
-  }
-}
-
-function closeAdminPinModal(verified = false) {
-  const resolver = uiState.adminPinModal.resolve;
-  uiState.adminPinModal = {
-    open: false,
-    reason: '',
-    error: '',
-    busy: false,
-    showPin: false,
-    resolve: null
-  };
-  renderAdminPinModal();
-  if (typeof resolver === 'function') {
-    resolver(verified);
-  }
-}
-
-function requestAdminPin(reason = '', initialError = '') {
-  if (uiState.adminPinModal.open && typeof uiState.adminPinModal.resolve === 'function') {
-    uiState.adminPinModal.resolve(false);
-  }
-  return new Promise((resolve) => {
-    uiState.adminPinModal = {
-      open: true,
-      reason,
-      error: initialError,
-      busy: false,
-      showPin: false,
-      resolve
-    };
-    renderAdminPinModal();
-  });
-}
-
-async function ensureAdminAccess(reason = '', initialError = '') {
-  if (isAdminUnlocked()) return true;
-  return requestAdminPin(reason, initialError);
-}
-
-/* ==========================================================================
-   MODAL 5: CONFIRMAÇÃO CUSTOMIZADA (DARK — SEM window.confirm)
-   ========================================================================== */
 function renderConfirmModal() {
   const backdrop = document.getElementById('confirmModalBackdrop');
   const modal = uiState.confirmModal;
@@ -1931,12 +1839,8 @@ function renderConfirmModal() {
 
   document.getElementById('confirmModalKicker').textContent = modal.kicker || 'CONFIRMAÇÃO';
   document.getElementById('confirmModalTitle').textContent = modal.title || 'Confirmar ação';
-
-  const body = document.getElementById('confirmModalBody');
-  body.innerHTML = `
-    <p style="margin:0;font-size:0.88rem;color:var(--text-secondary)">
-      ${escapeHtml(modal.message)}
-    </p>
+  document.getElementById('confirmModalBody').innerHTML = `
+    <p style="margin:0;font-size:0.88rem;color:var(--text-secondary)">${escapeHtml(modal.message)}</p>
     <div class="modal-actions-row">
       <button type="button" class="btn btn-sm btn-ghost" data-action="confirm-modal-no">Cancelar</button>
       <button type="button" class="btn btn-sm ${modal.danger ? 'btn-danger' : 'btn-primary'}" data-action="confirm-modal-yes">
@@ -1958,9 +1862,7 @@ function closeConfirmModal(accepted = false) {
     resolve: null
   };
   renderConfirmModal();
-  if (typeof resolver === 'function') {
-    resolver(accepted);
-  }
+  if (typeof resolver === 'function') resolver(accepted);
 }
 
 function openConfirmModal({ kicker = 'CONFIRMAÇÃO', title, message, confirmLabel = 'Confirmar', danger = true }) {
@@ -1981,7 +1883,25 @@ function openConfirmModal({ kicker = 'CONFIRMAÇÃO', title, message, confirmLab
   });
 }
 
-function renderActiveTab() {
+/* ==========================================================================
+   RENDER PRINCIPAL
+   ========================================================================== */
+function renderApp() {
+  const onboardingEl = document.getElementById('onboardingShell');
+  const champShellEl = document.getElementById('championshipShell');
+
+  if (uiState.screen !== 'championship') {
+    onboardingEl.classList.remove('hidden');
+    champShellEl.classList.add('hidden');
+    if (uiState.screen === 'entry') onboardingEl.innerHTML = renderEntryScreen();
+    else if (uiState.screen === 'create') onboardingEl.innerHTML = renderCreateScreen();
+    else if (uiState.screen === 'join') onboardingEl.innerHTML = renderJoinScreen();
+    renderConfirmModal();
+    return;
+  }
+
+  onboardingEl.classList.add('hidden');
+  champShellEl.classList.remove('hidden');
   renderHeader();
 
   const tabs = ['home', 'calendar', 'stats', 'submit'];
@@ -2001,70 +1921,76 @@ function renderActiveTab() {
   else if (uiState.activeTab === 'stats') renderStatsView();
   else if (uiState.activeTab === 'submit') renderSubmitView();
 
+  renderInviteModal();
+  renderMenuModal();
   renderRoundDetailModal();
-  renderLeagueModal();
-  renderProfileModal();
-  renderAdminPinModal();
   renderConfirmModal();
 }
 
 function switchTab(tabName) {
   if (!['home', 'calendar', 'stats', 'submit'].includes(tabName)) return;
   uiState.activeTab = tabName;
-  renderActiveTab();
+  renderApp();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-async function handleVisionFileSelected(slotIdx, file) {
-  if (!file) return;
-  const previous = uiState.visionPhotos[slotIdx];
-  if (previous?.url) {
-    URL.revokeObjectURL(previous.url);
+/* ==========================================================================
+   UPLOAD UNIFICADO (1 A 2 FOTOS) & GEMINI VISION
+   ========================================================================== */
+async function handleUnifiedFilesSelected(fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (files.length === 0) return;
+
+  const availableSlots = MAX_VISION_IMAGES - uiState.visionPhotos.length;
+  if (availableSlots <= 0) {
+    showToast(`Limite de ${MAX_VISION_IMAGES} fotos atingido.`);
+    return;
   }
-  uiState.visionPhotos[slotIdx] = null;
-  uiState.visionCompressingSlot = slotIdx;
+
+  const toProcess = files.slice(0, availableSlots);
+  if (files.length > availableSlots) {
+    showToast(`Máximo de ${MAX_VISION_IMAGES} fotos por análise.`);
+  }
+
+  uiState.visionCompressing = true;
   uiState.visionError = '';
-  renderActiveTab();
+  uiState.visionErrorDetail = '';
+  renderApp();
 
   try {
-    const compressed = await compressImageForVision(file, {
-      maxDimension: 1280,
-      quality: 0.78
-    });
-    uiState.visionPhotos[slotIdx] = compressed;
+    for (const file of toProcess) {
+      const compressed = await compressImageForVision(file, {
+        maxDimension: 1280,
+        quality: 0.78
+      });
+      if (uiState.visionPhotos.length < MAX_VISION_IMAGES) {
+        uiState.visionPhotos.push(compressed);
+      }
+    }
   } catch (err) {
-    uiState.visionError = err?.message || 'Não foi possível preparar a imagem selecionada.';
+    uiState.visionError = err?.message || 'Não foi possível preparar a imagem.';
     showToast(uiState.visionError);
   } finally {
-    uiState.visionCompressingSlot = null;
-    renderActiveTab();
+    uiState.visionCompressing = false;
+    renderApp();
   }
 }
 
-function clearVisionPhoto(slotIdx) {
-  const prev = uiState.visionPhotos[slotIdx];
-  if (prev?.url) {
-    URL.revokeObjectURL(prev.url);
-  }
-  if (prev) {
-    prev.base64Data = '';
-  }
-  uiState.visionPhotos[slotIdx] = null;
+function removeVisionPhotoAt(idx) {
+  const item = uiState.visionPhotos[idx];
+  if (item?.url) URL.revokeObjectURL(item.url);
+  if (item) item.base64Data = '';
+  uiState.visionPhotos.splice(idx, 1);
   uiState.visionError = '';
-  renderActiveTab();
+  renderApp();
 }
 
 function clearAllVisionPhotos() {
-  for (let i = 0; i < uiState.visionPhotos.length; i += 1) {
-    const prev = uiState.visionPhotos[i];
-    if (prev?.url) {
-      URL.revokeObjectURL(prev.url);
-    }
-    if (prev) {
-      prev.base64Data = '';
-    }
-    uiState.visionPhotos[i] = null;
+  for (const item of uiState.visionPhotos) {
+    if (item?.url) URL.revokeObjectURL(item.url);
+    if (item) item.base64Data = '';
   }
+  uiState.visionPhotos = [];
 }
 
 function formatTechnicalVisionError(err) {
@@ -2073,25 +1999,17 @@ function formatTechnicalVisionError(err) {
     ? `HTTP ${err.upstreamStatus}`
     : (err.httpStatus ? `HTTP ${err.httpStatus}` : (err.code ? `Código ${err.code}` : ''));
   const modelPart = Array.isArray(err.attemptedModels) && err.attemptedModels.length > 1
-    ? `modelos tentados: ${err.attemptedModels.join(', ')}`
+    ? `modelos: ${err.attemptedModels.join(', ')}`
     : (err.model ? `modelo ${err.model}` : '');
   const header = [statusPart, modelPart ? `(${modelPart})` : ''].filter(Boolean).join(' ');
   const msg = err.upstreamMessage ? String(err.upstreamMessage).trim() : '';
-
   if (!header && !msg) return '';
-  if (header && msg) return `Detalhe técnico: ${header} — ${msg}`;
-  return `Detalhe técnico: ${header || msg}`;
+  return header && msg ? `${header} — ${msg}` : (header || msg);
 }
 
 async function runGeminiVisionAnalysis() {
   if (uiState.visionAnalyzing) return;
-  if (uiState.demoMode) {
-    showToast('Desative o Modo Demo para usar a leitura por IA no campeonato oficial.');
-    return;
-  }
-
-  const photos = uiState.visionPhotos.filter(Boolean);
-  const payloadImages = photos.map((p) => ({
+  const payloadImages = uiState.visionPhotos.map((p) => ({
     name: p.name,
     mimeType: p.mimeType,
     sizeBytes: p.sizeBytes,
@@ -2110,21 +2028,21 @@ async function runGeminiVisionAnalysis() {
       { requireImageData: true }
     );
   } catch (err) {
-    uiState.visionError = err.message || 'Revise as fotos selecionadas antes de enviar.';
+    uiState.visionError = err.message || 'Revise as fotos selecionadas.';
     uiState.visionErrorDetail = '';
-    renderActiveTab();
+    renderApp();
     return;
   }
 
   uiState.visionAnalyzing = true;
   uiState.visionError = '';
   uiState.visionErrorDetail = '';
-  renderActiveTab();
+  renderApp();
 
   try {
     const data = getActiveData();
     const res = await client.prepareVisionUpload({
-      championshipId: data.activeChampionship?.id,
+      championshipId: data?.activeChampionship?.id,
       roundId: uiState.submitRoundId,
       captureScope: uiState.submitCaptureScope,
       images: payloadImages
@@ -2132,7 +2050,7 @@ async function runGeminiVisionAnalysis() {
 
     const vision = res?.vision;
     if (!vision || !Array.isArray(vision.conferenceGrid) || vision.conferenceGrid.length !== 20) {
-      throw new Error('O servidor retornou uma resposta incompleta da leitura por IA. Tente novamente.');
+      throw new Error('Resposta incompleta da leitura por IA.');
     }
 
     uiState.manualSessionMode = vision.captureScope === 'QUALIFYING' ? 'QUALIFYING_ONLY' : 'FULL';
@@ -2158,146 +2076,136 @@ async function runGeminiVisionAnalysis() {
     };
 
     uiState.manualEditorOpen = true;
-    renderActiveTab();
+    renderApp();
 
     const confCard = document.getElementById('conferenceSectionCard');
-    if (confCard) {
-      confCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-    showToast(
-      vision.warnings?.length
-        ? 'IA preencheu a grade! Revise os itens destacados antes de salvar.'
-        : 'Leitura concluída! Confira a grade e salve o resultado oficial.'
-    );
+    if (confCard) confCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    showToast(vision.warnings?.length ? 'Grade preenchida! Revise os alertas.' : 'Leitura concluída! Confira e salve.');
   } catch (err) {
-    uiState.visionError =
-      err?.message || 'Não foi possível analisar as imagens agora. Tente novamente ou preencha a grade manualmente.';
+    uiState.visionError = err?.message || 'Não foi possível analisar as imagens.';
     uiState.visionErrorDetail = formatTechnicalVisionError(err);
-    renderActiveTab();
+    renderApp();
   } finally {
     uiState.visionAnalyzing = false;
-    renderActiveTab();
+    renderApp();
   }
 }
 
-async function executeBackendMutation(
-  type,
-  data,
-  successMsg,
-  { requiresAdmin = false, adminReason = '' } = {}
-) {
-  if (uiState.demoMode) {
-    showToast('Desative o Modo Demo para gravar alterações no campeonato oficial.');
-    return false;
-  }
+/* ==========================================================================
+   TRANSIÇÕES DE CAMPEONATO (CRIAR, ENTRAR, CONTINUAR, SAIR)
+   ========================================================================== */
+async function enterActiveChampionship(code, { initialSnapshot = null, openInvite = false } = {}) {
+  const safeCode = extractChampionshipCode(code);
+  if (!safeCode) return;
 
-  if (requiresAdmin && !isAdminUnlocked()) {
-    const unlocked = await ensureAdminAccess(
-      adminReason || 'Informe o PIN de organizador para executar esta ação.'
-    );
-    if (!unlocked) return false;
+  setActiveChampionshipCode(safeCode);
+  updateBrowserUrlCode(safeCode);
+  uiState.screen = 'championship';
+  uiState.activeTab = 'home';
+  uiState.calendarEditMode = false;
+  uiState.selectedParticipantId = null;
+  uiState.selectedCircuitFilterId = '';
+  uiState.roundDetailModalId = null;
+  uiState.menuModalOpen = false;
+  uiState.inviteModalOpen = openInvite;
+  clearAllVisionPhotos();
+  uiState.visionSummary = null;
+  uiState.visionError = '';
+  uiState.manualEditorOpen = false;
+  renderApp();
+
+  const ok = await client.connect(safeCode, { initialSnapshot });
+  if (!ok && client.current.status === 'not-found') {
+    removeSessionForCode(safeCode);
+    updateBrowserUrlCode('');
+    uiState.screen = 'entry';
+    showToast('Campeonato não encontrado.');
+    renderApp();
+  }
+}
+
+async function openJoinFlowWithCode(rawCode) {
+  const code = extractChampionshipCode(rawCode);
+  uiState.screen = 'join';
+  uiState.joinFlow = {
+    codeInput: rawCode || '',
+    loading: Boolean(code),
+    error: '',
+    snapshot: null,
+    selectedDriverId: '',
+    photoName: '',
+    submitting: false
+  };
+  renderApp();
+
+  if (!code) {
+    if (rawCode) {
+      uiState.joinFlow.error = 'Código inválido. Use 6 letras/números ou cole o link.';
+      renderApp();
+    }
+    return;
   }
 
   try {
-    await client.sendCommand(type, data, { requiresAdmin });
-    if (successMsg) showToast(successMsg);
-    return true;
+    const snap = await client.fetchChampionshipByCode(code);
+    uiState.joinFlow.loading = false;
+    uiState.joinFlow.snapshot = snap;
+    uiState.joinFlow.codeInput = code;
+    renderApp();
   } catch (err) {
-    if (err?.code === 'ADMIN_PIN_REQUIRED' || err?.code === 'ADMIN_PIN_INVALID') {
-      clearStoredAdminPin();
-      renderHeader();
-      const reUnlocked = await requestAdminPin(
-        adminReason || 'Informe o PIN de organizador para confirmar esta ação.',
-        err.code === 'ADMIN_PIN_INVALID' ? err.message : ''
-      );
-      if (!reUnlocked) return false;
-      try {
-        await client.sendCommand(type, data, { requiresAdmin: true });
-        if (successMsg) showToast(successMsg);
-        return true;
-      } catch (retryErr) {
-        showToast(retryErr.message || 'Erro ao salvar alteração.');
-        return false;
-      }
-    }
-    showToast(err.message || 'Erro ao salvar alteração.');
-    return false;
+    uiState.joinFlow.loading = false;
+    uiState.joinFlow.error = err?.message || 'Campeonato não encontrado.';
+    renderApp();
   }
 }
 
-function lockOrganizerMode() {
-  clearStoredAdminPin();
-  uiState.calendarEditMode = false;
-  renderActiveTab();
-  showToast('Modo Organizador travado neste dispositivo.');
+async function executeBackendMutation(type, data, successMsg) {
+  try {
+    const res = await client.sendCommand(type, data);
+    if (successMsg) showToast(successMsg);
+    return res || true;
+  } catch (err) {
+    showToast(err.message || 'Erro ao salvar alteração.');
+    return null;
+  }
 }
 
+/* ==========================================================================
+   EVENTOS
+   ========================================================================== */
 function wireEvents() {
-  // Navegação inferior
   document.querySelectorAll('.nav-item[data-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      switchTab(btn.dataset.tab);
-    });
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
 
-  // Botões fixos do cabeçalho e modais
-  document.getElementById('openProfileModalBtn').addEventListener('click', () => {
-    uiState.profileModalOpen = true;
-    renderProfileModal();
+  document.getElementById('headerCodeBtn').addEventListener('click', () => {
+    uiState.inviteModalOpen = true;
+    renderInviteModal();
   });
 
-  document.getElementById('organizerStatusBtn').addEventListener('click', () => {
-    lockOrganizerMode();
+  document.getElementById('openInviteModalBtn').addEventListener('click', () => {
+    uiState.inviteModalOpen = true;
+    renderInviteModal();
   });
 
-  document.getElementById('toggleDemoBtn').addEventListener('click', () => {
-    uiState.demoMode = !uiState.demoMode;
-    uiState.selectedParticipantId = null;
-    uiState.roundDetailModalId = null;
-    uiState.visionSummary = null;
-    uiState.visionError = '';
-    syncManualRowsWithRound(true);
-    renderActiveTab();
-    showToast(
-      uiState.demoMode
-        ? 'Modo Demonstração ativado (dados isolados do campeonato oficial).'
-        : 'Retornando aos dados oficiais do campeonato.'
-    );
+  document.getElementById('closeInviteModalBtn').addEventListener('click', () => {
+    uiState.inviteModalOpen = false;
+    renderInviteModal();
   });
 
-  document.getElementById('exitDemoBtn').addEventListener('click', () => {
-    uiState.demoMode = false;
-    uiState.selectedParticipantId = null;
-    uiState.visionSummary = null;
-    uiState.visionError = '';
-    syncManualRowsWithRound(true);
-    renderActiveTab();
+  document.getElementById('openMenuModalBtn').addEventListener('click', () => {
+    uiState.menuModalOpen = true;
+    renderMenuModal();
   });
 
-  document.getElementById('openLeagueModalBtn').addEventListener('click', () => {
-    uiState.leagueModalOpen = true;
-    renderLeagueModal();
-  });
-
-  document.getElementById('closeLeagueModalBtn').addEventListener('click', () => {
-    uiState.leagueModalOpen = false;
-    renderLeagueModal();
+  document.getElementById('closeMenuModalBtn').addEventListener('click', () => {
+    uiState.menuModalOpen = false;
+    renderMenuModal();
   });
 
   document.getElementById('closeRoundModalBtn').addEventListener('click', () => {
     uiState.roundDetailModalId = null;
     renderRoundDetailModal();
-  });
-
-  document.getElementById('closeProfileModalBtn').addEventListener('click', () => {
-    uiState.profileModalOpen = false;
-    renderProfileModal();
-  });
-
-  document.getElementById('closeAdminPinModalBtn').addEventListener('click', () => {
-    if (!uiState.adminPinModal.busy) {
-      closeAdminPinModal(false);
-    }
   });
 
   document.getElementById('closeConfirmModalBtn').addEventListener('click', () => {
@@ -2306,48 +2214,40 @@ function wireEvents() {
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
-      if (uiState.confirmModal.open) {
-        closeConfirmModal(false);
-      } else if (uiState.adminPinModal.open && !uiState.adminPinModal.busy) {
-        closeAdminPinModal(false);
-      } else if (uiState.profileModalOpen) {
-        uiState.profileModalOpen = false;
-        renderProfileModal();
-      } else if (uiState.roundDetailModalId) {
-        uiState.roundDetailModalId = null;
-        renderRoundDetailModal();
-      } else if (uiState.leagueModalOpen) {
-        uiState.leagueModalOpen = false;
-        renderLeagueModal();
+      if (uiState.confirmModal.open) closeConfirmModal(false);
+      else if (uiState.inviteModalOpen) { uiState.inviteModalOpen = false; renderInviteModal(); }
+      else if (uiState.roundDetailModalId) { uiState.roundDetailModalId = null; renderRoundDetailModal(); }
+      else if (uiState.menuModalOpen) { uiState.menuModalOpen = false; renderMenuModal(); }
+    }
+  });
+
+  // Inputs controlados em tempo real (sem perder foco)
+  document.addEventListener('input', (event) => {
+    const target = event.target;
+    if (target.id === 'createChampNameInput') {
+      uiState.createFlow.name = target.value;
+    } else if (target.id === 'createPhotoNameInput') {
+      uiState.createFlow.photoName = target.value;
+      const submitBtn = document.querySelector('#createFinishForm button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = !uiState.createFlow.driverId || !target.value.trim() || uiState.createFlow.submitting;
+      }
+    } else if (target.id === 'joinCodeInput') {
+      uiState.joinFlow.codeInput = target.value;
+    } else if (target.id === 'joinPhotoNameInput') {
+      uiState.joinFlow.photoName = target.value;
+      const submitBtn = document.querySelector('#joinSeatForm button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = !uiState.joinFlow.selectedDriverId || !target.value.trim() || uiState.joinFlow.submitting;
       }
     }
   });
 
-  // Delegação central de cliques
   document.addEventListener('click', async (event) => {
-    if (event.target.id === 'confirmModalBackdrop') {
-      closeConfirmModal(false);
-      return;
-    }
-    if (event.target.id === 'adminPinModalBackdrop') {
-      if (!uiState.adminPinModal.busy) closeAdminPinModal(false);
-      return;
-    }
-    if (event.target.id === 'profileModalBackdrop') {
-      uiState.profileModalOpen = false;
-      renderProfileModal();
-      return;
-    }
-    if (event.target.id === 'leagueModalBackdrop') {
-      uiState.leagueModalOpen = false;
-      renderLeagueModal();
-      return;
-    }
-    if (event.target.id === 'roundModalBackdrop') {
-      uiState.roundDetailModalId = null;
-      renderRoundDetailModal();
-      return;
-    }
+    if (event.target.id === 'confirmModalBackdrop') { closeConfirmModal(false); return; }
+    if (event.target.id === 'inviteModalBackdrop') { uiState.inviteModalOpen = false; renderInviteModal(); return; }
+    if (event.target.id === 'menuModalBackdrop') { uiState.menuModalOpen = false; renderMenuModal(); return; }
+    if (event.target.id === 'roundModalBackdrop') { uiState.roundDetailModalId = null; renderRoundDetailModal(); return; }
 
     if (event.target.id === 'analyzeVisionBtn' || event.target.closest('#analyzeVisionBtn')) {
       await runGeminiVisionAnalysis();
@@ -2359,89 +2259,349 @@ function wireEvents() {
     const action = actionEl.dataset.action;
 
     switch (action) {
-      case 'open-profile-modal':
-        uiState.profileModalOpen = true;
-        renderProfileModal();
-        break;
-
-      case 'choose-profile-participant': {
-        const data = getActiveData();
-        const participant = (data.participants || []).find((p) => p.id === actionEl.dataset.participantId);
-        if (participant) {
-          saveUserProfileParticipant(participant);
-          uiState.selectedParticipantId = participant.id;
-          uiState.profileModalOpen = false;
-          renderActiveTab();
-          showToast(`Perfil selecionado: ${participant.name}.`);
-        }
-        break;
-      }
-
-      case 'choose-profile-visitor':
-        saveUserProfileVisitor();
-        uiState.profileModalOpen = false;
-        renderActiveTab();
-        showToast('Modo Visitante / Espectador ativado neste dispositivo.');
-        break;
-
-      case 'unlock-organizer':
-        await ensureAdminAccess('Digite o PIN de organizador para destravar as ações administrativas neste dispositivo.');
-        renderActiveTab();
-        break;
-
-      case 'lock-organizer':
-        lockOrganizerMode();
-        break;
-
-      case 'toggle-pin-visibility':
-        uiState.adminPinModal.showPin = !uiState.adminPinModal.showPin;
-        renderAdminPinModal();
-        break;
-
-      case 'cancel-admin-pin':
-        if (!uiState.adminPinModal.busy) {
-          closeAdminPinModal(false);
-        }
-        break;
-
       case 'confirm-modal-yes':
         closeConfirmModal(true);
         break;
-
       case 'confirm-modal-no':
         closeConfirmModal(false);
         break;
 
-      case 'set-standings-filter':
-        uiState.standingsFilter = actionEl.dataset.filter;
+      // === ENTRADA ===
+      case 'go-create':
+        uiState.screen = 'create';
+        uiState.createFlow = {
+          step: 1,
+          name: '',
+          selectedCircuitIds: [...OFFICIAL_SEASON_24_IDS],
+          driverId: '',
+          photoName: '',
+          submitting: false,
+          error: ''
+        };
+        renderApp();
+        break;
+
+      case 'go-join':
+        uiState.screen = 'join';
+        uiState.joinFlow = {
+          codeInput: '',
+          loading: false,
+          error: '',
+          snapshot: null,
+          selectedDriverId: '',
+          photoName: '',
+          submitting: false
+        };
+        renderApp();
+        break;
+
+      case 'back-to-entry':
+        uiState.screen = 'entry';
+        updateBrowserUrlCode('');
+        renderApp();
+        break;
+
+      case 'resume-championship':
+        await enterActiveChampionship(actionEl.dataset.code);
+        break;
+
+      // === CRIAR CAMPEONATO ===
+      case 'create-preset-24':
+        uiState.createFlow.selectedCircuitIds = [...OFFICIAL_SEASON_24_IDS];
+        renderApp();
+        break;
+
+      case 'create-preset-27':
+        uiState.createFlow.selectedCircuitIds = CIRCUITS_CATALOG.map((c) => c.id);
+        renderApp();
+        break;
+
+      case 'create-clear-tracks':
+        uiState.createFlow.selectedCircuitIds = [];
+        renderApp();
+        break;
+
+      case 'create-toggle-track': {
+        const cId = actionEl.dataset.circuitId;
+        const list = uiState.createFlow.selectedCircuitIds;
+        const idx = list.indexOf(cId);
+        if (idx >= 0) list.splice(idx, 1);
+        else list.push(cId);
+        renderApp();
+        break;
+      }
+
+      case 'create-move-track': {
+        const idx = Number(actionEl.dataset.idx);
+        const dir = Number(actionEl.dataset.dir);
+        const list = uiState.createFlow.selectedCircuitIds;
+        const target = idx + dir;
+        if (idx >= 0 && target >= 0 && target < list.length) {
+          [list[idx], list[target]] = [list[target], list[idx]];
+          renderApp();
+        }
+        break;
+      }
+
+      case 'create-remove-track': {
+        const idx = Number(actionEl.dataset.idx);
+        uiState.createFlow.selectedCircuitIds.splice(idx, 1);
+        renderApp();
+        break;
+      }
+
+      case 'create-next-step':
+        if (uiState.createFlow.selectedCircuitIds.length > 0) {
+          uiState.createFlow.step = 2;
+          uiState.createFlow.error = '';
+          renderApp();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        break;
+
+      case 'create-prev-step':
+        uiState.createFlow.step = 1;
+        renderApp();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        break;
+
+      case 'create-select-driver':
+        uiState.createFlow.driverId = actionEl.dataset.driverId;
+        uiState.createFlow.error = '';
+        renderApp();
+        requestAnimationFrame(() => {
+          document.getElementById('createPhotoNameInput')?.focus();
+        });
+        break;
+
+      // === ENTRAR EM CAMPEONATO ===
+      case 'join-reset-code':
+        uiState.joinFlow.snapshot = null;
+        uiState.joinFlow.selectedDriverId = '';
+        uiState.joinFlow.error = '';
+        updateBrowserUrlCode('');
+        renderApp();
+        break;
+
+      case 'join-select-driver':
+        uiState.joinFlow.selectedDriverId = actionEl.dataset.driverId;
+        uiState.joinFlow.error = '';
+        renderApp();
+        requestAnimationFrame(() => {
+          document.getElementById('joinPhotoNameInput')?.focus();
+        });
+        break;
+
+      case 'join-reclaim-seat': {
+        const snap = uiState.joinFlow.snapshot;
+        const participant = snap?.participants?.find((p) => p.id === actionEl.dataset.participantId);
+        if (!snap || !participant) break;
+        const pName = participant.photoName || participant.name;
+        const ok = await openConfirmModal({
+          kicker: 'ASSENTO OCUPADO',
+          title: `Entrar como ${pName}?`,
+          message: `Este assento já pertence a ${pName}. Confirme se você está acessando em outro aparelho.`,
+          confirmLabel: `Entrar como ${pName}`,
+          danger: false
+        });
+        if (!ok) break;
+        saveSessionForCode(snap.code, {
+          name: snap.activeChampionship?.name,
+          mode: 'participant',
+          participantId: participant.id,
+          driverId: participant.driverId,
+          photoName: pName
+        });
+        await enterActiveChampionship(snap.code, { initialSnapshot: snap });
+        showToast(`Conectado como ${pName}.`);
+        break;
+      }
+
+      case 'join-as-visitor': {
+        const snap = uiState.joinFlow.snapshot;
+        if (!snap) break;
+        saveSessionForCode(snap.code, {
+          name: snap.activeChampionship?.name,
+          mode: 'visitor',
+          participantId: null,
+          driverId: null,
+          photoName: ''
+        });
+        await enterActiveChampionship(snap.code, { initialSnapshot: snap });
+        break;
+      }
+
+      // === CONVITE & MENU ===
+      case 'open-invite-from-menu':
+        uiState.menuModalOpen = false;
+        uiState.inviteModalOpen = true;
+        renderApp();
+        break;
+
+      case 'open-menu-modal':
+        uiState.menuModalOpen = true;
+        renderMenuModal();
+        break;
+
+      case 'copy-invite-code': {
+        const code = getActiveCode();
+        const ok = await copyTextToClipboard(code);
+        showToast(ok ? `Código ${code} copiado!` : `Código: ${code}`);
+        break;
+      }
+
+      case 'copy-invite-link': {
+        const url = buildInviteUrl(getActiveCode());
+        const ok = await copyTextToClipboard(url);
+        showToast(ok ? 'Link de convite copiado!' : url);
+        break;
+      }
+
+      case 'copy-full-invite': {
+        const code = getActiveCode();
+        const url = buildInviteUrl(code);
+        const text = `Entre no campeonato F1 25!\nCódigo: ${code}\nLink: ${url}`;
+        const ok = await copyTextToClipboard(text);
+        showToast(ok ? 'Convite copiado!' : `Código: ${code}`);
+        break;
+      }
+
+      case 'switch-to-visitor': {
+        const data = getActiveData();
+        const code = getActiveCode();
+        saveSessionForCode(code, {
+          name: data?.activeChampionship?.name,
+          mode: 'visitor',
+          participantId: null,
+          driverId: null,
+          photoName: ''
+        });
+        uiState.menuModalOpen = false;
+        renderApp();
+        showToast('Modo Visitante ativado.');
+        break;
+      }
+
+      case 'pick-seat-in-current': {
+        const data = getActiveData();
+        if (!data) break;
+        uiState.menuModalOpen = false;
+        uiState.screen = 'join';
+        uiState.joinFlow = {
+          codeInput: data.code,
+          loading: false,
+          error: '',
+          snapshot: data,
+          selectedDriverId: '',
+          photoName: '',
+          submitting: false
+        };
+        renderApp();
+        break;
+      }
+
+      case 'switch-seat-to-existing': {
+        const data = getActiveData();
+        const p = data?.participants?.find((item) => item.id === actionEl.dataset.participantId);
+        if (!data || !p) break;
+        const pName = p.photoName || p.name;
+        saveSessionForCode(data.code, {
+          name: data.activeChampionship?.name,
+          mode: 'participant',
+          participantId: p.id,
+          driverId: p.driverId,
+          photoName: pName
+        });
+        uiState.selectedParticipantId = p.id;
+        uiState.menuModalOpen = false;
+        renderApp();
+        showToast(`Perfil alterado para ${pName}.`);
+        break;
+      }
+
+      case 'remove-participant': {
+        const data = getActiveData();
+        const pId = actionEl.dataset.participantId;
+        const p = data?.participants?.find((item) => item.id === pId);
+        const ok = await openConfirmModal({
+          kicker: 'GRID',
+          title: 'Liberar assento?',
+          message: `Remover ${p?.photoName || p?.name || 'este jogador'} do assento atual?`,
+          confirmLabel: 'Remover',
+          danger: true
+        });
+        if (!ok) break;
+        const removed = await executeBackendMutation(
+          'remove-participant',
+          { championshipId: data.activeChampionship?.id, participantId: pId },
+          'Assento liberado.'
+        );
+        if (removed && getMyParticipantId(data) === pId) {
+          saveSessionForCode(data.code, {
+            name: data.activeChampionship?.name,
+            mode: 'visitor',
+            participantId: null,
+            driverId: null,
+            photoName: ''
+          });
+          renderApp();
+        }
+        break;
+      }
+
+      case 'leave-to-entry': {
+        const ok = await openConfirmModal({
+          kicker: 'CAMPEONATOS',
+          title: 'Voltar para a tela inicial?',
+          message: 'Você poderá retornar depois usando o atalho "Continuar" ou o código do campeonato.',
+          confirmLabel: 'Trocar campeonato',
+          danger: false
+        });
+        if (!ok) break;
+        uiState.menuModalOpen = false;
+        clearActiveChampionshipCode();
+        updateBrowserUrlCode('');
+        client.disconnect();
+        uiState.screen = 'entry';
+        renderApp();
+        break;
+      }
+
+      case 'delete-championship': {
+        const data = getActiveData();
+        const code = getActiveCode();
+        const ok = await openConfirmModal({
+          kicker: 'AÇÃO IRREVERSÍVEL',
+          title: 'Apagar campeonato?',
+          message: `Todos os resultados, etapas e participantes de "${data?.activeChampionship?.name || code}" serão apagados permanentemente.`,
+          confirmLabel: 'Apagar tudo',
+          danger: true
+        });
+        if (!ok) break;
+        const res = await executeBackendMutation('delete-championship', {}, 'Campeonato apagado.');
+        if (res) {
+          uiState.menuModalOpen = false;
+          removeSessionForCode(code);
+          updateBrowserUrlCode('');
+          client.disconnect();
+          uiState.screen = 'entry';
+          renderApp();
+        }
+        break;
+      }
+
+      case 'retry-connect':
+        await client.connect(getActiveCode());
+        break;
+
+      // === INÍCIO, CALENDÁRIO, ESTATÍSTICAS, RESULTADO ===
+      case 'set-standings-tab':
+        uiState.standingsTab = actionEl.dataset.stab;
         renderHomeView();
         break;
 
       case 'switch-tab':
         switchTab(actionEl.dataset.tab);
-        break;
-
-      case 'enable-demo':
-        uiState.demoMode = true;
-        uiState.selectedParticipantId = null;
-        uiState.visionSummary = null;
-        uiState.visionError = '';
-        syncManualRowsWithRound(true);
-        renderActiveTab();
-        break;
-
-      case 'disable-demo':
-        uiState.demoMode = false;
-        uiState.selectedParticipantId = null;
-        uiState.visionSummary = null;
-        uiState.visionError = '';
-        syncManualRowsWithRound(true);
-        renderActiveTab();
-        break;
-
-      case 'open-league-modal':
-        uiState.leagueModalOpen = true;
-        renderLeagueModal();
         break;
 
       case 'open-round-detail':
@@ -2461,7 +2621,7 @@ function wireEvents() {
         uiState.submitRoundId = actionEl.dataset.roundId;
         uiState.visionSummary = null;
         uiState.visionError = '';
-        uiState.manualEditorOpen = true;
+        uiState.manualEditorOpen = action === 'edit-round-result';
         syncManualRowsWithRound(true);
         switchTab('submit');
         break;
@@ -2469,42 +2629,31 @@ function wireEvents() {
       case 'delete-round-result': {
         const data = getActiveData();
         const roundId = actionEl.dataset.roundId;
-        const round = data.rounds.find((r) => r.id === roundId);
-        const confirmed = await openConfirmModal({
-          kicker: 'AÇÃO DO ORGANIZADOR',
-          title: 'Excluir resultado oficial?',
-          message: `O resultado da Etapa ${round?.roundNumber || ''} (${round?.circuit?.grandPrix || 'Etapa'}) será removido e a classificação será recalculada imediatamente.`,
-          confirmLabel: 'Excluir Resultado',
+        const round = data?.rounds?.find((r) => r.id === roundId);
+        const ok = await openConfirmModal({
+          kicker: 'RESULTADO OFICIAL',
+          title: 'Apagar resultado desta etapa?',
+          message: `O resultado da Etapa ${round?.roundNumber || ''} (${getCircuitLabel(round?.circuit)}) será apagado e a classificação será recalculada.`,
+          confirmLabel: 'Apagar resultado',
           danger: true
         });
-        if (!confirmed) break;
+        if (!ok) break;
         const deleted = await executeBackendMutation(
           'delete-round-result',
           { championshipId: data.activeChampionship?.id, roundId },
-          'Resultado oficial removido da etapa.',
-          {
-            requiresAdmin: true,
-            adminReason: 'Excluir um resultado oficial já registrado exige o PIN de organizador.'
-          }
+          'Resultado apagado.'
         );
         if (deleted) {
           uiState.roundDetailModalId = null;
-          renderActiveTab();
+          renderApp();
         }
         break;
       }
 
-      case 'toggle-calendar-edit': {
-        if (!uiState.calendarEditMode) {
-          const allowed = await ensureAdminAccess(
-            'Editar, adicionar ou reordenar etapas do calendário exige o PIN de organizador.'
-          );
-          if (!allowed) break;
-        }
+      case 'toggle-calendar-edit':
         uiState.calendarEditMode = !uiState.calendarEditMode;
         renderCalendarView();
         break;
-      }
 
       case 'move-round': {
         const data = getActiveData();
@@ -2518,11 +2667,7 @@ function wireEvents() {
           await executeBackendMutation(
             'reorder-rounds',
             { championshipId: data.activeChampionship?.id, orderedRoundIds: ids },
-            'Ordem do calendário atualizada.',
-            {
-              requiresAdmin: true,
-              adminReason: 'Reordenar etapas do calendário exige o PIN de organizador.'
-            }
+            'Ordem atualizada.'
           );
         }
         break;
@@ -2532,22 +2677,18 @@ function wireEvents() {
         const data = getActiveData();
         const roundId = actionEl.dataset.roundId;
         const round = data.rounds.find((r) => r.id === roundId);
-        const confirmed = await openConfirmModal({
+        const ok = await openConfirmModal({
           kicker: 'CALENDÁRIO',
-          title: 'Remover etapa do calendário?',
-          message: `Deseja remover a Etapa ${round?.roundNumber || ''} (${round?.circuit?.grandPrix || 'Pista'}) do calendário?`,
-          confirmLabel: 'Remover Etapa',
+          title: 'Excluir etapa?',
+          message: `Remover Etapa ${round?.roundNumber || ''} (${getCircuitLabel(round?.circuit)}) do calendário?`,
+          confirmLabel: 'Excluir',
           danger: true
         });
-        if (!confirmed) break;
+        if (!ok) break;
         await executeBackendMutation(
           'remove-round',
           { championshipId: data.activeChampionship?.id, roundId },
-          'Etapa removida do calendário.',
-          {
-            requiresAdmin: true,
-            adminReason: 'Excluir etapas do calendário exige o PIN de organizador.'
-          }
+          'Etapa removida.'
         );
         break;
       }
@@ -2562,8 +2703,14 @@ function wireEvents() {
         renderStatsView();
         break;
 
+      case 'set-capture-scope':
+        uiState.submitCaptureScope = actionEl.dataset.scope;
+        uiState.visionError = '';
+        renderSubmitView();
+        break;
+
       case 'remove-vision-photo':
-        clearVisionPhoto(Number(actionEl.dataset.slot));
+        removeVisionPhotoAt(Number(actionEl.dataset.idx));
         break;
 
       case 'toggle-manual-editor':
@@ -2602,53 +2749,25 @@ function wireEvents() {
         break;
       }
 
-      case 'dismiss-all-row-warnings': {
+      case 'dismiss-all-row-warnings':
         uiState.manualRows.forEach((r) => {
           r.needsReview = false;
           r.warningMessages = [];
         });
         renderSubmitView();
         break;
-      }
-
-      case 'remove-participant': {
-        const data = getActiveData();
-        const participantId = actionEl.dataset.participantId;
-        const participant = data.participants.find((p) => p.id === participantId);
-        const confirmed = await openConfirmModal({
-          kicker: 'PARTICIPANTES HUMANOS',
-          title: 'Liberar vaga do piloto?',
-          message: `Deseja desvincular ${participant?.name || 'este participante'} do piloto atual?`,
-          confirmLabel: 'Liberar Vaga',
-          danger: true
-        });
-        if (!confirmed) break;
-        await executeBackendMutation(
-          'remove-participant',
-          { championshipId: data.activeChampionship?.id, participantId },
-          'Vaga de piloto liberada.',
-          {
-            requiresAdmin: true,
-            adminReason: 'Gerenciar vagas de participantes humanos exige o PIN de organizador.'
-          }
-        );
-        break;
-      }
 
       default:
         break;
     }
   });
 
-  // Delegação de mudanças em inputs e selects
   document.addEventListener('change', async (event) => {
     const target = event.target;
 
-    if (target.dataset.visionSlot !== undefined) {
-      const slotIdx = Number(target.dataset.visionSlot);
-      const file = target.files?.[0];
-      if (file) {
-        await handleVisionFileSelected(slotIdx, file);
+    if (target.id === 'unifiedGalleryInput' || target.id === 'unifiedCameraInput') {
+      if (target.files?.length) {
+        await handleUnifiedFilesSelected(target.files);
       }
       target.value = '';
       return;
@@ -2669,42 +2788,17 @@ function wireEvents() {
       return;
     }
 
-    if (target.id === 'submitScopeSelect') {
-      uiState.submitCaptureScope = target.value;
-      uiState.visionError = '';
-      return;
-    }
-
-    if (target.id === 'switchChampionshipSelect') {
-      const changed = await executeBackendMutation(
-        'select-championship',
-        { championshipId: target.value },
-        'Campeonato ativo alterado.',
-        {
-          requiresAdmin: true,
-          adminReason: 'Alternar o campeonato ativo exige o PIN de organizador.'
-        }
-      );
-      if (!changed) renderLeagueModal();
-      return;
-    }
-
     if (target.dataset.action === 'change-round-date') {
       const data = getActiveData();
-      const updated = await executeBackendMutation(
+      await executeBackendMutation(
         'update-round',
         {
           championshipId: data.activeChampionship?.id,
           roundId: target.dataset.roundId,
           raceDate: target.value || null
         },
-        'Data da etapa atualizada.',
-        {
-          requiresAdmin: true,
-          adminReason: 'Editar etapas do calendário exige o PIN de organizador.'
-        }
+        'Data atualizada.'
       );
-      if (!updated) renderCalendarView();
       return;
     }
 
@@ -2716,11 +2810,8 @@ function wireEvents() {
 
       if (field === 'driverId') {
         const newDriverId = target.value;
-        // Troca automática caso outro slot já esteja com esse piloto para evitar duplicação
         const otherRow = uiState.manualRows.find((r, i) => i !== idx && r.driverId === newDriverId);
-        if (otherRow) {
-          otherRow.driverId = row.driverId;
-        }
+        if (otherRow) otherRow.driverId = row.driverId;
         row.driverId = newDriverId;
         row.needsReview = false;
         row.warningMessages = [];
@@ -2740,36 +2831,155 @@ function wireEvents() {
     }
   });
 
-  // Delegação de formulários
   document.addEventListener('submit', async (event) => {
     const form = event.target;
 
-    if (form.id === 'adminPinForm') {
+    if (form.id === 'createFinishForm') {
       event.preventDefault();
-      if (uiState.adminPinModal.busy) return;
-      const fd = new FormData(form);
-      const pin = String(fd.get('pin') || '').trim();
-      if (!pin) {
-        uiState.adminPinModal.error = 'Informe o PIN de organizador.';
-        renderAdminPinModal();
+      const cf = uiState.createFlow;
+      if (cf.submitting) return;
+      const photoName = cf.photoName.trim();
+      if (!cf.driverId || !photoName) {
+        cf.error = 'Escolha um piloto e informe seu nome exato nas fotos.';
+        renderApp();
         return;
       }
-
-      uiState.adminPinModal.busy = true;
-      uiState.adminPinModal.error = '';
-      renderAdminPinModal();
+      cf.submitting = true;
+      cf.error = '';
+      renderApp();
 
       try {
-        await client.verifyAdminPin(pin);
-        setStoredAdminPin(pin);
-        closeAdminPinModal(true);
-        renderActiveTab();
-        showToast('Modo Organizador destravado neste dispositivo.');
+        const res = await client.createChampionship({
+          name: cf.name.trim() || 'Campeonato F1 25',
+          season: 2025,
+          circuitIds: cf.selectedCircuitIds,
+          creator: {
+            driverId: cf.driverId,
+            photoName
+          }
+        });
+        saveSessionForCode(res.code, {
+          name: res.state?.activeChampionship?.name || 'Campeonato F1 25',
+          mode: 'participant',
+          participantId: res.creatorParticipantId,
+          driverId: cf.driverId,
+          photoName
+        });
+        await enterActiveChampionship(res.code, {
+          initialSnapshot: res.state,
+          openInvite: true
+        });
+        showToast(`Campeonato criado! Código: ${res.code}`);
       } catch (err) {
-        uiState.adminPinModal.busy = false;
-        uiState.adminPinModal.error =
-          err?.message || 'Não foi possível validar o PIN de organizador.';
-        renderAdminPinModal();
+        cf.submitting = false;
+        cf.error = err?.message || 'Não foi possível criar o campeonato.';
+        renderApp();
+      }
+      return;
+    }
+
+    if (form.id === 'joinCodeForm') {
+      event.preventDefault();
+      await openJoinFlowWithCode(uiState.joinFlow.codeInput);
+      return;
+    }
+
+    if (form.id === 'joinSeatForm') {
+      event.preventDefault();
+      const jf = uiState.joinFlow;
+      if (jf.submitting || !jf.snapshot) return;
+      const photoName = jf.photoName.trim();
+      if (!jf.selectedDriverId || !photoName) {
+        jf.error = 'Escolha um piloto livre e digite seu nome exato nas fotos.';
+        renderApp();
+        return;
+      }
+      jf.submitting = true;
+      jf.error = '';
+      renderApp();
+
+      try {
+        const res = await client.sendCommand(
+          'upsert-participant',
+          {
+            championshipId: jf.snapshot.activeChampionship?.id,
+            driverId: jf.selectedDriverId,
+            photoName,
+            name: photoName
+          },
+          { useOptimisticVersion: false, codeOverride: jf.snapshot.code }
+        );
+        const participantId = res?.extra?.participantId || null;
+        saveSessionForCode(jf.snapshot.code, {
+          name: res?.state?.activeChampionship?.name || jf.snapshot.activeChampionship?.name,
+          mode: 'participant',
+          participantId,
+          driverId: jf.selectedDriverId,
+          photoName
+        });
+        await enterActiveChampionship(jf.snapshot.code, {
+          initialSnapshot: res?.state || jf.snapshot
+        });
+        showToast(`Bem-vindo ao grid, ${photoName}!`);
+      } catch (err) {
+        jf.submitting = false;
+        jf.error = err?.message || 'Não foi possível reservar este assento.';
+        renderApp();
+      }
+      return;
+    }
+
+    if (form.id === 'updateMySeatForm') {
+      event.preventDefault();
+      const data = getActiveData();
+      const profile = getUserProfile(data);
+      if (!data || !profile.participant) return;
+      const fd = new FormData(form);
+      const photoName = String(fd.get('photoName') || '').trim();
+      const driverId = String(fd.get('driverId') || '').trim();
+      const res = await executeBackendMutation(
+        'upsert-participant',
+        {
+          championshipId: data.activeChampionship?.id,
+          participantId: profile.participant.id,
+          driverId,
+          photoName,
+          name: photoName
+        },
+        'Assento atualizado.'
+      );
+      if (res) {
+        saveSessionForCode(data.code, {
+          name: data.activeChampionship?.name,
+          mode: 'participant',
+          participantId: profile.participant.id,
+          driverId,
+          photoName
+        });
+        uiState.menuModalOpen = false;
+        renderApp();
+      }
+      return;
+    }
+
+    if (form.id === 'renameChampionshipForm') {
+      event.preventDefault();
+      const data = getActiveData();
+      const fd = new FormData(form);
+      const newName = String(fd.get('name') || '').trim();
+      const res = await executeBackendMutation(
+        'update-championship',
+        {
+          championshipId: data.activeChampionship?.id,
+          name: newName,
+          season: data.activeChampionship?.season || 2025,
+          status: data.activeChampionship?.status || 'ACTIVE'
+        },
+        'Nome atualizado.'
+      );
+      if (res) {
+        saveSessionForCode(data.code, { name: newName });
+        renderApp();
       }
       return;
     }
@@ -2778,96 +2988,16 @@ function wireEvents() {
       event.preventDefault();
       const data = getActiveData();
       const fd = new FormData(form);
-      const added = await executeBackendMutation(
+      const res = await executeBackendMutation(
         'add-round',
         {
           championshipId: data.activeChampionship?.id,
           circuitId: fd.get('circuitId'),
           raceDate: fd.get('raceDate') || null
         },
-        'Etapa adicionada ao calendário.',
-        {
-          requiresAdmin: true,
-          adminReason: 'Criar etapas no calendário exige o PIN de organizador.'
-        }
+        'Etapa adicionada.'
       );
-      if (added) form.reset();
-      return;
-    }
-
-    if (form.id === 'addParticipantForm') {
-      event.preventDefault();
-      const data = getActiveData();
-      const fd = new FormData(form);
-      const saved = await executeBackendMutation(
-        'upsert-participant',
-        {
-          championshipId: data.activeChampionship?.id,
-          name: fd.get('name'),
-          driverId: fd.get('driverId')
-        },
-        'Participante vinculado ao piloto!',
-        {
-          requiresAdmin: true,
-          adminReason: 'Gerenciar vagas de pilotos humanos exige o PIN de organizador.'
-        }
-      );
-      if (saved) form.reset();
-      return;
-    }
-
-    if (form.id === 'updateChampionshipForm') {
-      event.preventDefault();
-      const data = getActiveData();
-      const fd = new FormData(form);
-      await executeBackendMutation(
-        'update-championship',
-        {
-          championshipId: data.activeChampionship?.id,
-          name: fd.get('name'),
-          season: data.activeChampionship?.season || 2025,
-          status: fd.get('status')
-        },
-        'Dados do campeonato atualizados.',
-        {
-          requiresAdmin: true,
-          adminReason: 'Alterar configurações do campeonato exige o PIN de organizador.'
-        }
-      );
-      return;
-    }
-
-    if (form.id === 'createChampionshipForm') {
-      event.preventDefault();
-      const fd = new FormData(form);
-      const created = await executeBackendMutation(
-        'create-championship',
-        {
-          name: fd.get('name'),
-          season: Number(fd.get('season') || 2025)
-        },
-        'Novo campeonato criado!',
-        {
-          requiresAdmin: true,
-          adminReason: 'Criar um novo campeonato exige o PIN de organizador.'
-        }
-      );
-      if (created) form.reset();
-      return;
-    }
-
-    if (form.id === 'connectionConfigForm') {
-      event.preventDefault();
-      const fd = new FormData(form);
-      try {
-        setClientActorLabel(fd.get('actorLabel'));
-        setServerBaseUrlOverride(fd.get('serverUrl'));
-        await client.connect();
-        showToast('Configurações de conexão atualizadas.');
-        renderLeagueModal();
-      } catch (err) {
-        showToast(err.message || 'Endereço de servidor inválido.');
-      }
+      if (res) form.reset();
       return;
     }
 
@@ -2876,6 +3006,17 @@ function wireEvents() {
       const data = getActiveData();
       const targetRound = data.rounds.find((r) => r.id === uiState.submitRoundId) || null;
       const overwritingConfirmed = isOverwritingConfirmedSession(targetRound, uiState.manualSessionMode);
+
+      if (overwritingConfirmed) {
+        const confirmed = await openConfirmModal({
+          kicker: 'SOBRESCREVER RESULTADO',
+          title: 'Substituir resultado já salvo?',
+          message: `A Etapa ${targetRound?.roundNumber || ''} (${getCircuitLabel(targetRound?.circuit)}) já possui resultado confirmado. Deseja sobrescrever com esta nova grade?`,
+          confirmLabel: 'Sobrescrever',
+          danger: true
+        });
+        if (!confirmed) return;
+      }
 
       const positionsPayload = uiState.manualRows.map((r, idx) => ({
         driverId: r.driverId,
@@ -2894,22 +3035,19 @@ function wireEvents() {
           championshipId: data.activeChampionship?.id,
           roundId: uiState.submitRoundId,
           sessionMode: uiState.manualSessionMode,
-          submittedBy: getEffectiveActorName(data.participants, data.drivers),
+          submittedBy: getEffectiveActorName(data.code, data.participants, data.drivers),
           positions: positionsPayload
         },
         uiState.manualSessionMode === 'QUALIFYING_ONLY'
-          ? 'Grid de largada confirmado e sincronizado!'
-          : 'Resultado oficial confirmado! Classificação e estatísticas recalculadas em tempo real.',
-        {
-          requiresAdmin: overwritingConfirmed,
-          adminReason: 'Esta etapa já possui resultado confirmado. Sobrescrever resultados oficiais exige o PIN de organizador.'
-        }
+          ? 'Grid de largada salvo!'
+          : 'Resultado oficial salvo!'
       );
 
       if (saved) {
         clearAllVisionPhotos();
         uiState.visionSummary = null;
         uiState.visionError = '';
+        uiState.manualEditorOpen = false;
         renderSubmitView();
       }
     }
@@ -2919,30 +3057,31 @@ function wireEvents() {
 // Ponte nativa para o botão Voltar do Android (Capacitor MainActivity)
 window.F125Navigation = {
   back() {
-    if (uiState.confirmModal.open) {
-      closeConfirmModal(false);
+    if (uiState.confirmModal.open) { closeConfirmModal(false); return true; }
+    if (uiState.inviteModalOpen) { uiState.inviteModalOpen = false; renderInviteModal(); return true; }
+    if (uiState.roundDetailModalId) { uiState.roundDetailModalId = null; renderRoundDetailModal(); return true; }
+    if (uiState.menuModalOpen) { uiState.menuModalOpen = false; renderMenuModal(); return true; }
+    if (uiState.screen === 'create') {
+      if (uiState.createFlow.step === 2) {
+        uiState.createFlow.step = 1;
+        renderApp();
+        return true;
+      }
+      uiState.screen = 'entry';
+      renderApp();
       return true;
     }
-    if (uiState.adminPinModal.open) {
-      if (!uiState.adminPinModal.busy) closeAdminPinModal(false);
+    if (uiState.screen === 'join') {
+      if (uiState.joinFlow.snapshot) {
+        uiState.joinFlow.snapshot = null;
+        renderApp();
+        return true;
+      }
+      uiState.screen = 'entry';
+      renderApp();
       return true;
     }
-    if (uiState.profileModalOpen) {
-      uiState.profileModalOpen = false;
-      renderProfileModal();
-      return true;
-    }
-    if (uiState.roundDetailModalId) {
-      uiState.roundDetailModalId = null;
-      renderRoundDetailModal();
-      return true;
-    }
-    if (uiState.leagueModalOpen) {
-      uiState.leagueModalOpen = false;
-      renderLeagueModal();
-      return true;
-    }
-    if (uiState.activeTab !== 'home') {
+    if (uiState.screen === 'championship' && uiState.activeTab !== 'home') {
       switchTab('home');
       return true;
     }
@@ -2951,27 +3090,55 @@ window.F125Navigation = {
 };
 
 client.subscribe(({ state, event }) => {
+  if (event?.type === 'championship-deleted') {
+    const oldCode = getActiveCode();
+    if (oldCode) removeSessionForCode(oldCode);
+    updateBrowserUrlCode('');
+    client.disconnect();
+    uiState.screen = 'entry';
+    showToast('Este campeonato foi apagado.');
+    renderApp();
+    return;
+  }
+
+  if (state?.code && state?.activeChampionship?.name) {
+    saveSessionForCode(state.code, { name: state.activeChampionship.name });
+  }
+
   if (event?.type === 'round-result-saved') {
     syncManualRowsWithRound(true);
   }
-  if (
-    !uiState.demoMode &&
-    !uiState.profileAutoPrompted &&
-    state &&
-    Array.isArray(state.participants) &&
-    state.participants.length > 0 &&
-    !uiState.leagueModalOpen &&
-    !uiState.adminPinModal.open
-  ) {
-    const profile = resolveActiveUserProfile(state.participants, state.drivers || []);
-    if (profile.mode === 'unset') {
-      uiState.profileAutoPrompted = true;
-      uiState.profileModalOpen = true;
-    }
-  }
-  renderActiveTab();
+  renderApp();
 });
 
-wireEvents();
-renderActiveTab();
-client.connect();
+async function bootstrap() {
+  wireEvents();
+
+  // 1. Verifica link de convite (?code=XXXXXX) na URL
+  const urlCode = typeof window !== 'undefined'
+    ? extractChampionshipCode(new URLSearchParams(window.location.search).get('code') || '')
+    : '';
+
+  if (urlCode) {
+    const saved = getSavedSessionForCode(urlCode);
+    if (saved) {
+      await enterActiveChampionship(urlCode);
+    } else {
+      await openJoinFlowWithCode(urlCode);
+    }
+    return;
+  }
+
+  // 2. Verifica campeonato ativo salvo no aparelho
+  const activeCode = getActiveChampionshipCode();
+  if (activeCode) {
+    await enterActiveChampionship(activeCode);
+    return;
+  }
+
+  // 3. Caso contrário, exibe a Tela de Entrada enxuta
+  uiState.screen = 'entry';
+  renderApp();
+}
+
+bootstrap();

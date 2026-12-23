@@ -177,28 +177,45 @@ function buildPromptText({ captureScope, roundInfo, participants = [], imageCoun
       ? 'QUALIFYING (grid de largada 1..20; fastest_lap sempre false)'
       : 'RACE (resultado final 1..20, status FINISHED/DNF/DSQ/DNS e fastest_lap)';
 
-  const rosterCompact = DRIVERS_2025.map((d) => {
-    const team = TEAMS_BY_ID[d.teamId]?.name || d.teamId;
-    return `${d.id} | ${d.name} (${d.code} #${d.carNumber}, ${team})`;
-  }).join('\n');
+  const driversById = new Map(DRIVERS_2025.map((d) => [d.id, d]));
+  const humanDriverIds = new Set();
 
-  const participantsCompact = participants.length > 0
-    ? '\nGAMERTAGS HUMANAS -> driver_id:\n' +
-      participants.map((p) => `"${p.name}" -> ${p.driverId}`).join('\n')
+  const humanMappings = (Array.isArray(participants) ? participants : [])
+    .map((p) => {
+      const driverId = p?.driverId || p?.driver_id;
+      const photoName = String(p?.photoName || p?.photo_name || p?.name || '').trim();
+      const official = driversById.get(driverId);
+      if (!driverId || !photoName || !official) return null;
+      humanDriverIds.add(driverId);
+      const team = TEAMS_BY_ID[official.teamId]?.name || official.teamId;
+      return `- Se aparecer "${photoName}" na foto, mapeie OBRIGATORIAMENTE para driver_id="${driverId}" (equipe ${team}, substituindo ${official.name}).`;
+    })
+    .filter(Boolean);
+
+  const aiDriversRoster = DRIVERS_2025
+    .filter((d) => !humanDriverIds.has(d.id))
+    .map((d) => {
+      const team = TEAMS_BY_ID[d.teamId]?.name || d.teamId;
+      return `${d.id} | ${d.name} (${d.code} #${d.carNumber}, ${team})`;
+    })
+    .join('\n');
+
+  const humanSection = humanMappings.length > 0
+    ? ['JOGADORES HUMANOS NESTE CAMPEONATO (PRIORIDADE MÁXIMA):', ...humanMappings].join('\n')
     : '';
 
   const roundTag = roundInfo
-    ? `Etapa ${roundInfo.roundNumber}: ${roundInfo.grandPrix || roundInfo.circuitName || ''}.`
+    ? `Etapa ${roundInfo.roundNumber}: ${roundInfo.circuitName || roundInfo.grandPrix || ''}.`
     : '';
 
   return [
     `Extraia a tabela de resultados do jogo F1 25 em JSON. Sessão: ${sessionLabel}. ${roundTag} Fotos: ${imageCount}.`,
-    'PILOTOS 2025 (driver_id | Nome (Código #Número, Equipe)):',
-    rosterCompact,
-    participantsCompact,
+    humanSection,
+    'PILOTOS IA RESTANTES DO GRID 2025 (driver_id | Nome (Código #Número, Equipe)):',
+    aiDriversRoster,
     'REGRAS:',
     '- Retorne em `images` cada foto separada (`image_index`: 1 ou 2).',
-    '- Associe sobrenomes, abreviações ou gamertags ao `driver_id` exato acima. Se houver gamertag desconhecida, deduza pela equipe caso o companheiro já apareça na tabela (confidence ~0.78); se ambíguo/ilegível, use `driver_id: ""`, copie o texto em `raw_driver_text` e indique `team_hint`/`notes`.',
+    '- Respeite primeiro os nomes exatos dos JOGADORES HUMANOS acima; para os demais, associe sobrenomes ou abreviações ao `driver_id` de IA correspondente. Se aparecer gamertag desconhecida, deduza pela equipe caso o companheiro já esteja na tabela (confidence ~0.78); se ilegível/ambíguo, use `driver_id: ""`, copie o texto em `raw_driver_text` e indique `team_hint`/`notes`.',
     '- `status`: "FINISHED" (tempo/+volta), "DNF" (DNF/RET/NC), "DSQ" (DSQ/DQ) ou "DNS".',
     '- `fastest_lap`: true apenas na linha com ícone/destaque roxo de melhor volta em RACE (sempre false em QUALIFYING).',
     '- `qualifying_position`: preencha 1..20 somente se houver coluna GRID visível em RACE; senão 0.',

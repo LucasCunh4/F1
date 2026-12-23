@@ -69,6 +69,36 @@ export function resolveDriverIdFromText(rawName, drivers = DRIVERS_2025, partici
     return null;
   }
 
+  // 1. Associação prioritária com nome exato nas fotos (photoName / name) dos participantes humanos
+  if (Array.isArray(participants) && participants.length > 0) {
+    for (const p of participants) {
+      const pDriverId = p?.driverId || p?.driver_id;
+      if (!pDriverId || !drivers.some((d) => d.id === pDriverId)) continue;
+      const candidates = [p?.photoName, p?.photo_name, p?.name]
+        .map((val) => normalizeTextToken(val))
+        .filter((val) => val.length >= 2);
+      for (const candidate of candidates) {
+        if (token === candidate) {
+          return pDriverId;
+        }
+      }
+    }
+    for (const p of participants) {
+      const pDriverId = p?.driverId || p?.driver_id;
+      if (!pDriverId || !drivers.some((d) => d.id === pDriverId)) continue;
+      const candidates = [p?.photoName, p?.photo_name, p?.name]
+        .map((val) => normalizeTextToken(val))
+        .filter((val) => val.length >= 3);
+      const tokenWords = token.split(' ');
+      for (const candidate of candidates) {
+        if (tokenWords.includes(candidate) || token.includes(candidate)) {
+          return pDriverId;
+        }
+      }
+    }
+  }
+
+  // 2. Associação direta com catálogo oficial de pilotos 2025
   for (const driver of drivers) {
     if (normalizeTextToken(driver.id) === token) return driver.id;
     if (normalizeTextToken(driver.name) === token) return driver.id;
@@ -82,20 +112,7 @@ export function resolveDriverIdFromText(rawName, drivers = DRIVERS_2025, partici
     }
   }
 
-  // Associação direta com nome de participante humano vinculado no campeonato
-  if (Array.isArray(participants)) {
-    for (const p of participants) {
-      const pName = normalizeTextToken(p?.name);
-      const pDriverId = p?.driverId || p?.driver_id;
-      if (pName && pName.length >= 3 && pDriverId && (token === pName || token.split(' ').includes(pName))) {
-        if (drivers.some((d) => d.id === pDriverId)) {
-          return pDriverId;
-        }
-      }
-    }
-  }
-
-  // Busca por sobrenome contido na string (ex.: "44 L. HAMILTON" ou "PIASTRI +1.234")
+  // 3. Busca por sobrenome contido na string (ex.: "44 L. HAMILTON" ou "PIASTRI +1.234")
   const words = token.split(' ');
   for (const driver of drivers) {
     const surname = normalizeTextToken(driver.name.split(' ').slice(-1)[0]);

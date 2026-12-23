@@ -70,7 +70,7 @@ function createSqliteHubHarness() {
   // Instancia hub mockando ctx do Durable Object com SQLite real
   const hub = Object.create(ChampionshipHub.prototype);
   hub.sql = sqlAdapter;
-  hub.env = { ADMIN_PIN: '  2025  ' };
+  hub.env = {};
   hub.ctx = {
     storage: { sql: sqlAdapter, transactionSync },
     getWebSockets: () => []
@@ -82,39 +82,42 @@ function createSqliteHubHarness() {
   return { hub, broadcasts };
 }
 
-test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reordenável, proteção por PIN, resultado oficial e integridade', () => {
+test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações livres sem PIN, pódio e construtores', () => {
   const { hub, broadcasts } = createSqliteHubHarness();
-  const validPin = '2025';
 
-  const initial = hub.buildSnapshot();
-  assert.equal(initial.teams.length, 10);
-  assert.equal(initial.drivers.length, 20);
-  assert.equal(initial.circuits.length, 24);
-  assert.equal(initial.rounds.length, 0);
-  assert.equal(initial.adminPinConfigured, true);
-
-  // 0. Ações administrativas exigem PIN válido (401 sem PIN, 403 PIN errado)
-  assert.throws(
-    () => hub.executeCommand({ id: 'req-no-pin', type: 'upsert-participant', data: { name: 'Lucas', driverId: 'gabriel-bortoleto' } }),
-    (err) => err.code === 'ADMIN_PIN_REQUIRED' && err.status === 401
-  );
-  assert.throws(
-    () => hub.executeCommand({ id: 'req-bad-pin', type: 'upsert-participant', adminPin: '9999', data: { name: 'Lucas', driverId: 'gabriel-bortoleto' } }),
-    (err) => err.code === 'ADMIN_PIN_INVALID' && err.status === 403
-  );
-
-  // 1. Vincular dois participantes humanos (com PIN válido)
-  hub.executeCommand({
-    id: 'req-p1',
-    type: 'upsert-participant',
-    adminPin: validPin,
-    data: { name: 'Lucas', driverId: 'gabriel-bortoleto' }
+  // Inicializa novo campeonato isolado com código curto, 2 pistas (1 invertida) e criador
+  const created = hub.initializeNewChampionship({
+    code: 'F125BR',
+    name: 'Liga dos Amigos',
+    season: 2025,
+    circuitIds: ['australia-melbourne', 'austria-spielberg-reverse'],
+    creator: { driverId: 'gabriel-bortoleto', photoName: 'LucasF1_25' }
   });
+  assert.equal(created.collision, false);
+  assert.equal(created.code, 'F125BR');
+
+  // Colisão impedida no mesmo DO
+  assert.equal(
+    hub.initializeNewChampionship({ code: 'F125BR', circuitIds: ['italy-monza'] }).collision,
+    true
+  );
+
+  let snap = created.state;
+  assert.equal(snap.code, 'F125BR');
+  assert.equal(snap.teams.length, 10);
+  assert.equal(snap.drivers.length, 20);
+  assert.equal(snap.circuits.length, 27);
+  assert.equal(snap.circuits.filter((c) => c.isInverted).length, 3);
+  assert.equal(snap.rounds.length, 2);
+  assert.equal(snap.rounds[0].status, 'NEXT');
+  assert.equal(snap.participants.length, 1);
+  assert.equal(snap.participants[0].photoName, 'LucasF1_25');
+
+  // Entrar segundo jogador humano sem PIN
   hub.executeCommand({
     id: 'req-p2',
     type: 'upsert-participant',
-    adminPin: validPin,
-    data: { name: 'Matheus', driverId: 'lewis-hamilton' }
+    data: { photoName: 'Matheus_44', driverId: 'lewis-hamilton' }
   });
 
   // Impedir dois participantes no mesmo piloto
@@ -122,44 +125,24 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
     hub.executeCommand({
       id: 'req-p-dup',
       type: 'upsert-participant',
-      adminPin: validPin,
-      data: { name: 'Outro', driverId: 'gabriel-bortoleto' }
+      data: { photoName: 'Outro', driverId: 'gabriel-bortoleto' }
     });
-  }, /vinculado a outro participante/);
+  }, /ocupado por outro jogador/);
 
-  // 2. Adicionar duas etapas e reordenar (protegido por PIN)
-  hub.executeCommand({
-    id: 'req-r1',
-    type: 'add-round',
-    adminPin: validPin,
-    data: { circuitId: 'australia-melbourne', raceDate: '2025-03-16' }
-  });
-  hub.executeCommand({
-    id: 'req-r2',
-    type: 'add-round',
-    adminPin: validPin,
-    data: { circuitId: 'brazil-interlagos', raceDate: '2025-05-04' }
-  });
-
-  let snap = hub.buildSnapshot();
-  assert.equal(snap.rounds.length, 2);
-  assert.equal(snap.rounds[0].status, 'NEXT');
-  assert.equal(snap.rounds[1].status, 'UPCOMING');
-
-  // Reordenar Interlagos para Etapa 1
+  // Reordenar pista invertida para Etapa 1 (livre sem PIN)
   hub.executeCommand({
     id: 'req-reorder',
     type: 'reorder-rounds',
-    adminPin: validPin,
     data: { orderedRoundIds: [snap.rounds[1].id, snap.rounds[0].id] }
   });
 
   snap = hub.buildSnapshot();
-  assert.equal(snap.rounds[0].circuitId, 'brazil-interlagos');
+  assert.equal(snap.rounds[0].circuitId, 'austria-spielberg-reverse');
+  assert.equal(snap.rounds[0].circuit.isInverted, true);
   assert.equal(snap.rounds[0].roundNumber, 1);
   assert.equal(snap.rounds[0].status, 'NEXT');
 
-  // 3. Registrar resultado completo da Etapa 1 SEM PIN (sessão ainda em aberto)
+  // Registrar resultado completo da Etapa 1 (Bortoleto/LucasF1_25 P1 + VR = 26 pts; Hamilton/Matheus_44 P2 = 18 pts)
   const orderedIds = [
     'gabriel-bortoleto',
     'lewis-hamilton',
@@ -176,27 +159,13 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   hub.executeCommand({
     id: 'req-save-res1',
     type: 'save-round-result',
-    actorName: 'Lucas (BOR)',
+    actorName: 'LucasF1_25',
     data: {
       roundId: snap.rounds[0].id,
       sessionMode: 'FULL',
       positions
     }
   });
-
-  // Sobrescrever sessão já confirmada EXIGE PIN
-  assert.throws(
-    () => hub.executeCommand({
-      id: 'req-overwrite-no-pin',
-      type: 'save-round-result',
-      data: {
-        roundId: snap.rounds[0].id,
-        sessionMode: 'FULL',
-        positions
-      }
-    }),
-    (err) => err.code === 'ADMIN_PIN_REQUIRED' && err.status === 401
-  );
 
   // Idempotência: repetir mesmo requestId não duplica nem lança erro
   const dupAck = hub.executeCommand({
@@ -212,15 +181,20 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
 
   snap = hub.buildSnapshot();
   assert.equal(snap.rounds[0].status, 'COMPLETED');
-  assert.equal(snap.rounds[0].result.submittedBy, 'Lucas (BOR)');
+  assert.equal(snap.rounds[0].result.submittedBy, 'LucasF1_25');
+  assert.equal(snap.rounds[0].result.podium.length, 3);
+  assert.equal(snap.rounds[0].result.podium[0].displayName, 'LucasF1_25');
   assert.equal(snap.rounds[1].status, 'NEXT');
   assert.equal(snap.standings[0].driverId, 'gabriel-bortoleto');
+  assert.equal(snap.standings[0].displayName, 'LucasF1_25');
   assert.equal(snap.standings[0].totalPoints, 26);
   assert.equal(snap.standings[1].driverId, 'lewis-hamilton');
   assert.equal(snap.standings[1].totalPoints, 18);
+  assert.equal(snap.constructorStandings.length, 10);
+  assert.equal(snap.constructorStandings[0].totalPoints >= 26, true);
   assert.equal(snap.participantProfiles.length, 2);
 
-  // 4. Preparação do contrato de visão computacional (sem persistir imagens)
+  // Preparação do contrato de visão computacional (sem persistir imagens)
   const visionPrep = hub.executeCommand({
     id: 'req-vision-1',
     type: 'prepare-vision-upload',
@@ -235,7 +209,7 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   });
   assert.equal(visionPrep.extra.imagesDiscardedImmediately, true);
   assert.equal(visionPrep.extra.persistedInDatabase, false);
-  assert.ok(broadcasts.length >= 5);
+  assert.ok(broadcasts.length >= 3);
 });
 
 test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0, fallback ordenado, timeout por tentativa e diagnóstico por modelo', async () => {

@@ -2,14 +2,19 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_WS_BYTES = 65536;
 export const MAX_HTTP_BYTES = 22 * 1024 * 1024; // Suporta envio temporário de até 2 fotos em memória
 
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+export const CHAMPIONSHIP_CODE_LENGTH = 6;
+
 export const ERROR_MESSAGES = Object.freeze({
   BAD_PAYLOAD: 'Dados enviados são inválidos ou incompletos.',
   NOT_FOUND: 'Recurso solicitado não foi encontrado.',
+  CODE_REQUIRED: 'Informe um código de campeonato válido (6 caracteres).',
+  CHAMPIONSHIP_NOT_FOUND: 'Campeonato não encontrado para este código. Confira o código ou link.',
   ORIGIN_DENIED: 'Origem não autorizada para acessar o servidor do campeonato.',
   MESSAGE_TOO_LARGE: 'O tamanho da requisição excede o limite permitido.',
   STALE_STATE: 'O campeonato foi atualizado por outro participante. Sincronizando dados mais recentes.',
   REQUEST_REUSED: 'Este identificador de requisição já foi utilizado com dados diferentes.',
-  DUPLICATE_DRIVER_ASSIGNMENT: 'Este piloto já está vinculado a outro participante neste campeonato.',
+  DUPLICATE_DRIVER_ASSIGNMENT: 'Este piloto já está ocupado por outro jogador neste campeonato.',
   DRIVER_UNAVAILABLE: 'Este piloto está marcado como indisponível.',
   ROUND_LOCKED: 'Esta etapa já está sendo processada por outro envio simultâneo. Aguarde alguns segundos.',
   ROUND_HAS_RESULTS: 'Esta etapa já possui resultado oficial. Remova o resultado antes de excluir a pista.',
@@ -22,56 +27,9 @@ export const ERROR_MESSAGES = Object.freeze({
   VISION_AUTH_ERROR: 'Falha de autenticação com a API Gemini. Verifique a chave GEMINI_API_KEY no Cloudflare.',
   VISION_UNREADABLE: 'Não foi possível extrair posições válidas das imagens enviadas. Tente uma foto mais nítida.',
   VISION_UPSTREAM_ERROR: 'Serviço de leitura por IA temporariamente indisponível. Tente novamente ou preencha manualmente.',
-  ADMIN_PIN_NOT_CONFIGURED: 'O PIN de organizador (ADMIN_PIN) ainda não está configurado no servidor Cloudflare Workers. Configure a variável secreta para liberar ações administrativas.',
-  ADMIN_PIN_REQUIRED: 'Ação restrita ao organizador. Informe o PIN de organizador para continuar.',
-  ADMIN_PIN_INVALID: 'PIN de organizador inválido. Verifique o código informado e tente novamente.',
   RATE_LIMIT: 'Muitas operações seguidas. Aguarde alguns instantes.',
   INTERNAL_ERROR: 'Não foi possível concluir a operação no servidor.'
 });
-
-export const ADMIN_PROTECTED_COMMANDS = new Set([
-  'create-championship',
-  'select-championship',
-  'update-championship',
-  'upsert-participant',
-  'remove-participant',
-  'add-round',
-  'update-round',
-  'reorder-rounds',
-  'remove-round',
-  'delete-round-result'
-]);
-
-function constantTimeEqual(a, b) {
-  const enc = new TextEncoder();
-  const bufA = enc.encode(a);
-  const bufB = enc.encode(b);
-  const maxLen = Math.max(bufA.length, bufB.length);
-  let diff = bufA.length ^ bufB.length;
-  for (let i = 0; i < maxLen; i += 1) {
-    diff |= (bufA[i] ?? 0) ^ (bufB[i] ?? 0);
-  }
-  return diff === 0;
-}
-
-export function getConfiguredAdminPin(env) {
-  return String(env?.ADMIN_PIN ?? '').trim();
-}
-
-export function verifyAdminPin(env, providedPin) {
-  const configured = getConfiguredAdminPin(env);
-  if (!configured) {
-    throw new AppError('ADMIN_PIN_NOT_CONFIGURED', null, 503);
-  }
-  const provided = String(providedPin ?? '').trim();
-  if (!provided) {
-    throw new AppError('ADMIN_PIN_REQUIRED', null, 401);
-  }
-  if (!constantTimeEqual(configured, provided)) {
-    throw new AppError('ADMIN_PIN_INVALID', null, 403);
-  }
-  return true;
-}
 
 export class AppError extends Error {
   constructor(code = 'BAD_PAYLOAD', customMessage = null, status = 400, details = null) {
@@ -110,6 +68,40 @@ export function sanitizeText(value, maxLength = 80, allowEmpty = false) {
     requireValue(cleaned.length > 0, 'BAD_PAYLOAD', 400, 'Campo obrigatório em branco.');
   }
   return cleaned;
+}
+
+export function extractChampionshipCode(raw) {
+  const input = String(raw || '').trim();
+  if (!input) return '';
+  let candidate = input;
+  const urlMatch = input.match(/[?&]code=([A-Za-z0-9]+)/i);
+  if (urlMatch) {
+    candidate = urlMatch[1];
+  } else {
+    candidate = candidate.replace(/^#/, '').replace(/[^A-Za-z0-9]/g, '');
+  }
+  return candidate.toUpperCase();
+}
+
+export function normalizeChampionshipCode(raw) {
+  const code = extractChampionshipCode(raw);
+  requireValue(
+    /^[A-Z0-9]{6}$/.test(code),
+    'CODE_REQUIRED',
+    400,
+    'Informe um código de campeonato válido com 6 caracteres.'
+  );
+  return code;
+}
+
+export function generateChampionshipCode() {
+  const bytes = new Uint8Array(CHAMPIONSHIP_CODE_LENGTH);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < CHAMPIONSHIP_CODE_LENGTH; i += 1) {
+    out += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return out;
 }
 
 export function parseWsEnvelope(raw) {

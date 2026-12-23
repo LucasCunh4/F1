@@ -1,15 +1,14 @@
 import { DurableObject } from 'cloudflare:workers';
 import {
   PROTOCOL_VERSION,
-  ADMIN_PROTECTED_COMMANDS,
   AppError,
   requireValue,
   isPlainObject,
   validateRequestId,
   sanitizeText,
+  normalizeChampionshipCode,
   parseWsEnvelope,
-  formatError,
-  verifyAdminPin
+  formatError
 } from './protocol.mjs';
 import { initializeDatabase, DEFAULT_CHAMPIONSHIP_ID } from './schema.mjs';
 import {
@@ -18,6 +17,7 @@ import {
   DEFAULT_SCORING_CONFIG,
   calculateDriverRacePoints,
   computeChampionshipStandings,
+  computeConstructorStandings,
   computeParticipantStatistics
 } from '../../shared/scoring.mjs';
 import { enrichDriverWithTeam } from '../../shared/grid-2025.mjs';
@@ -35,37 +35,51 @@ export class ChampionshipHub extends DurableObject {
     });
   }
 
+  getMeta(key) {
+    const row = this.sql.exec('SELECT value FROM HubMeta WHERE key = ?', key).toArray()[0];
+    return row ? row.value : null;
+  }
+
+  setMeta(key, value) {
+    this.sql.exec(
+      'INSERT INTO HubMeta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      key,
+      String(value)
+    );
+  }
+
   getVersion() {
-    const row = this.sql.exec('SELECT value FROM HubMeta WHERE key = ?', 'version').toArray()[0];
-    return row ? Number(row.value) : 1;
+    const val = this.getMeta('version');
+    return val ? Number(val) : 1;
   }
 
   bumpVersion() {
     const next = this.getVersion() + 1;
-    this.sql.exec(
-      'INSERT INTO HubMeta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      'version',
-      String(next)
-    );
+    this.setMeta('version', String(next));
     return next;
   }
 
+  isInitialized() {
+    if (this.getMeta('initialized') === '0') return false;
+    const champ = this.sql.exec('SELECT id FROM Championships LIMIT 1').toArray()[0];
+    return Boolean(champ);
+  }
+
+  getChampionshipCode() {
+    const metaCode = this.getMeta('championship_code');
+    if (metaCode) return metaCode;
+    const row = this.sql.exec('SELECT code FROM Championships LIMIT 1').toArray()[0];
+    return row?.code || null;
+  }
+
   getActiveChampionshipId() {
-    const row = this.sql.exec('SELECT value FROM HubMeta WHERE key = ?', 'active_championship_id').toArray()[0];
-    if (row) {
-      const exists = this.sql.exec('SELECT id FROM Championships WHERE id = ?', row.value).toArray()[0];
-      if (exists) return row.value;
+    const saved = this.getMeta('active_championship_id');
+    if (saved) {
+      const exists = this.sql.exec('SELECT id FROM Championships WHERE id = ?', saved).toArray()[0];
+      if (exists) return saved;
     }
     const fallback = this.sql.exec('SELECT id FROM Championships ORDER BY created_at DESC LIMIT 1').toArray()[0];
     return fallback?.id || DEFAULT_CHAMPIONSHIP_ID;
-  }
-
-  setActiveChampionshipId(championshipId) {
-    this.sql.exec(
-      'INSERT INTO HubMeta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
-      'active_championship_id',
-      championshipId
-    );
   }
 
   recomputeCalendarStatuses(championshipId) {
@@ -100,15 +114,111 @@ export class ChampionshipHub extends DurableObject {
     });
   }
 
+  initializeNewChampionship({ code, name = 'Campeonato F1 25', season = 2025, circuitIds = [], creator = null }) {
+    const safeCode = normalizeChampionshipCode(code);
+    if (this.isInitialized()) {
+      return { collision: true };
+    }
+
+    const safeName = sanitizeText(String(name || 'Campeonato F1 25'), 64);
+    const safeSeason = Number(season || 2025);
+    requireValue(Number.isInteger(safeSeason) && safeSeason >= 2020 && safeSeason <= 2035, 'BAD_PAYLOAD', 400, 'Temporada inválida.');
+    requireValue(Array.isArray(circuitIds) && circuitIds.length >= 1 && circuitIds.length <= 40, 'BAD_PAYLOAD', 400, 'Selecione pelo menos 1 pista para o calendário.');
+
+    const validCircuitIds = new Set(
+      this.sql.exec('SELECT id FROM Circuits').toArray().map((c) => c.id)
+    );
+    const cleanedCircuitIds = circuitIds.map((rawId) => {
+      const cId = sanitizeText(String(rawId), 64);
+      requireValue(validCircuitIds.has(cId), 'NOT_FOUND', 404, `Circuito inválido: ${cId}`);
+      return cId;
+    });
+
+    let creatorSpec = null;
+    if (creator !== null && creator !== undefined) {
+      requireValue(isPlainObject(creator), 'BAD_PAYLOAD');
+      const driverId = sanitizeText(String(creator.driverId || ''), 64);
+      const driver = this.sql.exec('SELECT id, available FROM Drivers WHERE id = ?', driverId).toArray()[0];
+      requireValue(driver, 'NOT_FOUND', 404, 'Piloto não encontrado no grid 2025.');
+      requireValue(driver.available === 1, 'DRIVER_UNAVAILABLE', 409);
+      const photoName = sanitizeText(String(creator.photoName || creator.name || ''), 40);
+      creatorSpec = { driverId, photoName };
+    }
+
+    let creatorParticipantId = null;
+    this.ctx.storage.transactionSync(() => {
+      const nowIso = new Date().toISOString();
+      const champId = `champ-${safeCode.toLowerCase()}`;
+
+      this.sql.exec('DELETE FROM Championships');
+      this.sql.exec('DELETE FROM ProcessedRequests');
+      this.sql.exec('DELETE FROM RoundSubmissionLocks');
+
+      this.sql.exec(
+        `INSERT INTO Championships (id, code, name, season, status, scoring_config, created_at)
+         VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?)`,
+        champId,
+        safeCode,
+        safeName,
+        safeSeason,
+        JSON.stringify(DEFAULT_SCORING_CONFIG),
+        nowIso
+      );
+
+      cleanedCircuitIds.forEach((circuitId, idx) => {
+        const order = idx + 1;
+        this.sql.exec(
+          `INSERT INTO ChampionshipRounds (id, championship_id, circuit_id, round_number, sort_order, status, race_date)
+           VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+          `rnd-${crypto.randomUUID().slice(0, 12)}`,
+          champId,
+          circuitId,
+          order,
+          order,
+          order === 1 ? 'NEXT' : 'UPCOMING'
+        );
+      });
+
+      if (creatorSpec) {
+        creatorParticipantId = `part-${crypto.randomUUID().slice(0, 12)}`;
+        this.sql.exec(
+          `INSERT INTO Participants (id, name, photo_name, driver_id, championship_id, status)
+           VALUES (?, ?, ?, ?, ?, 'ACTIVE')`,
+          creatorParticipantId,
+          creatorSpec.photoName,
+          creatorSpec.photoName,
+          creatorSpec.driverId,
+          champId
+        );
+      }
+
+      this.setMeta('initialized', '1');
+      this.setMeta('championship_code', safeCode);
+      this.setMeta('active_championship_id', champId);
+      this.setMeta('version', '1');
+    });
+
+    return {
+      collision: false,
+      code: safeCode,
+      creatorParticipantId,
+      state: this.buildSnapshot()
+    };
+  }
+
   buildSnapshot(requestedChampionshipId = null) {
+    requireValue(this.isInitialized(), 'CHAMPIONSHIP_NOT_FOUND', 404);
+
     const activeId = requestedChampionshipId || this.getActiveChampionshipId();
+    const code = this.getChampionshipCode();
 
     const championships = this.sql.exec(
-      `SELECT id, name, season, status, scoring_config, created_at
+      `SELECT id, code, name, season, status, scoring_config, created_at
        FROM Championships
        ORDER BY created_at DESC`
     ).toArray().map((row) => ({
       id: row.id,
+      code: row.code || code,
       name: row.name,
       season: row.season,
       status: row.status,
@@ -134,31 +244,37 @@ export class ChampionshipHub extends DurableObject {
     const driversMap = Object.fromEntries(drivers.map((d) => [d.id, d]));
 
     const circuits = this.sql.exec(
-      'SELECT id, slug, name, grand_prix, country, flag FROM Circuits ORDER BY name ASC'
+      'SELECT id, slug, short_name, name, grand_prix, country, flag, is_inverted FROM Circuits'
     ).toArray().map((c) => ({
       id: c.id,
       slug: c.slug,
+      shortName: c.short_name || c.grand_prix,
       name: c.name,
       grandPrix: c.grand_prix,
       country: c.country,
-      flag: c.flag
+      flag: c.flag,
+      isInverted: Boolean(c.is_inverted)
     }));
     const circuitsMap = Object.fromEntries(circuits.map((c) => [c.id, c]));
 
     const participants = this.sql.exec(
-      `SELECT id, name, driver_id, championship_id, status
+      `SELECT id, name, photo_name, driver_id, championship_id, status
        FROM Participants
        WHERE championship_id = ? AND status = 'ACTIVE'
        ORDER BY name ASC`,
       champId
-    ).toArray().map((p) => ({
-      id: p.id,
-      name: p.name,
-      driverId: p.driver_id,
-      championshipId: p.championship_id,
-      status: p.status,
-      driver: driversMap[p.driver_id] || null
-    }));
+    ).toArray().map((p) => {
+      const photoName = p.photo_name || p.name;
+      return {
+        id: p.id,
+        name: photoName,
+        photoName,
+        driverId: p.driver_id,
+        championshipId: p.championship_id,
+        status: p.status,
+        driver: driversMap[p.driver_id] || null
+      };
+    });
     const participantsByDriver = Object.fromEntries(participants.map((p) => [p.driverId, p]));
 
     const rawRounds = this.sql.exec(
@@ -195,18 +311,20 @@ export class ChampionshipHub extends DurableObject {
       }
       const driver = driversMap[pos.driver_id] || null;
       const participant = participantsByDriver[pos.driver_id] || null;
+      const displayName = participant?.photoName || participant?.name || driver?.name || pos.driver_id;
       positionsByResult.get(pos.race_result_id).push({
         id: pos.id,
         raceResultId: pos.race_result_id,
         driverId: pos.driver_id,
         driverName: driver?.name || pos.driver_id,
+        displayName,
         driverCode: driver?.code || '',
         flag: driver?.flag || '🏁',
         teamId: driver?.teamId || '',
         teamName: driver?.teamName || '',
         teamColor: driver?.teamColor || '#888888',
         isParticipant: Boolean(participant),
-        participantName: participant?.name || null,
+        participantName: participant?.photoName || participant?.name || null,
         qualifyingPosition: pos.qualifying_position,
         finishPosition: pos.finish_position,
         status: pos.status,
@@ -221,10 +339,13 @@ export class ChampionshipHub extends DurableObject {
     for (const res of rawResults) {
       const positions = positionsByResult.get(res.id) || [];
       const poleEntry = positions.find((p) => p.qualifyingPosition === 1) || null;
-      const winnerEntry =
+      const podium =
         res.processing_status === 'CONFIRMED'
-          ? positions.find((p) => p.finishPosition === 1 && p.status === 'FINISHED') || null
-          : null;
+          ? positions
+              .filter((p) => p.status === 'FINISHED' && p.finishPosition >= 1 && p.finishPosition <= 3)
+              .sort((a, b) => a.finishPosition - b.finishPosition)
+          : [];
+      const winnerEntry = podium.find((p) => p.finishPosition === 1) || null;
       const fastestLapEntry =
         res.processing_status === 'CONFIRMED'
           ? positions.find((p) => p.fastestLap && p.status !== 'DSQ') || null
@@ -240,6 +361,7 @@ export class ChampionshipHub extends DurableObject {
         poleDriver: poleEntry,
         winnerDriver: winnerEntry,
         fastestLapDriver: fastestLapEntry,
+        podium,
         positions
       });
     }
@@ -294,6 +416,14 @@ export class ChampionshipHub extends DurableObject {
       racePositions: confirmedPositions
     });
 
+    const constructorStandings = computeConstructorStandings({
+      drivers,
+      teams,
+      participants,
+      raceResults: confirmedResults,
+      racePositions: confirmedPositions
+    });
+
     const participantProfiles = participants
       .map((p) =>
         computeParticipantStatistics({
@@ -314,11 +444,10 @@ export class ChampionshipHub extends DurableObject {
     return {
       v: PROTOCOL_VERSION,
       source: 'OFFICIAL_BACKEND',
-      isDemo: false,
+      code: activeChampionship?.code || code,
       version: this.getVersion(),
       serverNow: Date.now(),
       connectedClients: activeSockets,
-      adminPinConfigured: Boolean(String(this.env?.ADMIN_PIN ?? '').trim()),
       championships,
       activeChampionship,
       teams,
@@ -327,13 +456,15 @@ export class ChampionshipHub extends DurableObject {
       participants,
       rounds,
       standings,
+      constructorStandings,
       participantProfiles
     };
   }
 
-  executeCommand({ id, type, data = {}, expectedVersion = null, actorName = null, adminPin = null }) {
+  executeCommand({ id, type, data = {}, expectedVersion = null, actorName = null }) {
     validateRequestId(id);
     requireValue(isPlainObject(data), 'BAD_PAYLOAD');
+    requireValue(this.isInitialized(), 'CHAMPIONSHIP_NOT_FOUND', 404);
 
     if (type === 'sync') {
       return {
@@ -342,10 +473,6 @@ export class ChampionshipHub extends DurableObject {
         event: null,
         state: this.buildSnapshot(typeof data.championshipId === 'string' ? data.championshipId : null)
       };
-    }
-
-    if (ADMIN_PROTECTED_COMMANDS.has(type)) {
-      verifyAdminPin(this.env, adminPin);
     }
 
     const fingerprint = JSON.stringify([type, data]);
@@ -359,7 +486,7 @@ export class ChampionshipHub extends DurableObject {
         duplicate: true,
         changed: false,
         event: null,
-        state: this.buildSnapshot()
+        state: this.isInitialized() ? this.buildSnapshot() : null
       };
     }
 
@@ -370,41 +497,13 @@ export class ChampionshipHub extends DurableObject {
 
     let event = null;
     let extraResult = null;
+    let deletedChampionship = false;
 
     this.ctx.storage.transactionSync(() => {
       const now = Date.now();
-      // Limpa locks expirados
       this.sql.exec('DELETE FROM RoundSubmissionLocks WHERE expires_at <= ?', now);
 
       switch (type) {
-        case 'create-championship': {
-          const name = sanitizeText(data.name, 64);
-          const season = Number(data.season || 2025);
-          requireValue(Number.isInteger(season) && season >= 2020 && season <= 2035, 'BAD_PAYLOAD', 400, 'Temporada inválida.');
-          const champId = `champ-${crypto.randomUUID().slice(0, 12)}`;
-          this.sql.exec(
-            `INSERT INTO Championships (id, name, season, status, scoring_config, created_at)
-             VALUES (?, ?, ?, 'ACTIVE', ?, ?)`,
-            champId,
-            name,
-            season,
-            JSON.stringify(DEFAULT_SCORING_CONFIG),
-            new Date(now).toISOString()
-          );
-          this.setActiveChampionshipId(champId);
-          event = { type: 'championship-created', championshipId: champId, actorName };
-          break;
-        }
-
-        case 'select-championship': {
-          const champId = sanitizeText(data.championshipId, 64);
-          const found = this.sql.exec('SELECT id FROM Championships WHERE id = ?', champId).toArray()[0];
-          requireValue(found, 'NOT_FOUND', 404, 'Campeonato não encontrado.');
-          this.setActiveChampionshipId(champId);
-          event = { type: 'championship-selected', championshipId: champId, actorName };
-          break;
-        }
-
         case 'update-championship': {
           const champId = sanitizeText(data.championshipId || this.getActiveChampionshipId(), 64);
           const found = this.sql.exec('SELECT id FROM Championships WHERE id = ?', champId).toArray()[0];
@@ -425,9 +524,18 @@ export class ChampionshipHub extends DurableObject {
           break;
         }
 
+        case 'delete-championship': {
+          this.sql.exec('DELETE FROM Championships');
+          this.sql.exec('DELETE FROM RoundSubmissionLocks');
+          this.setMeta('initialized', '0');
+          deletedChampionship = true;
+          event = { type: 'championship-deleted', actorName };
+          break;
+        }
+
         case 'upsert-participant': {
           const champId = sanitizeText(data.championshipId || this.getActiveChampionshipId(), 64);
-          const name = sanitizeText(data.name, 40);
+          const photoName = sanitizeText(String(data.photoName || data.name || ''), 40);
           const driverId = sanitizeText(data.driverId, 64);
           const driver = this.sql.exec('SELECT id, available FROM Drivers WHERE id = ?', driverId).toArray()[0];
           requireValue(driver, 'NOT_FOUND', 404, 'Piloto não encontrado no grid 2025.');
@@ -453,23 +561,26 @@ export class ChampionshipHub extends DurableObject {
 
           if (exists) {
             this.sql.exec(
-              'UPDATE Participants SET name = ?, driver_id = ?, status = ? WHERE id = ?',
-              name,
+              'UPDATE Participants SET name = ?, photo_name = ?, driver_id = ?, status = ? WHERE id = ?',
+              photoName,
+              photoName,
               driverId,
               'ACTIVE',
               participantId
             );
           } else {
             this.sql.exec(
-              'INSERT INTO Participants (id, name, driver_id, championship_id, status) VALUES (?, ?, ?, ?, ?)',
+              'INSERT INTO Participants (id, name, photo_name, driver_id, championship_id, status) VALUES (?, ?, ?, ?, ?, ?)',
               participantId,
-              name,
+              photoName,
+              photoName,
               driverId,
               champId,
               'ACTIVE'
             );
           }
-          event = { type: 'participant-upserted', participantId, driverId, actorName };
+          extraResult = { participantId, driverId, photoName };
+          event = { type: 'participant-upserted', participantId, driverId, photoName, actorName };
           break;
         }
 
@@ -609,24 +720,6 @@ export class ChampionshipHub extends DurableObject {
 
           const sessionMode = String(data.sessionMode || 'FULL').toUpperCase();
           requireValue(['FULL', 'QUALIFYING_ONLY'].includes(sessionMode), 'BAD_PAYLOAD');
-
-          const existingResult = this.sql.exec(
-            'SELECT id, processing_status FROM RaceResults WHERE championship_id = ? AND round_id = ?',
-            champId,
-            roundId
-          ).toArray()[0];
-
-          const isOverwritingConfirmed = Boolean(
-            existingResult &&
-            (
-              existingResult.processing_status === 'CONFIRMED' ||
-              (existingResult.processing_status === 'QUALIFYING_RECORDED' && sessionMode === 'QUALIFYING_ONLY')
-            )
-          );
-          if (isOverwritingConfirmed) {
-            verifyAdminPin(this.env, adminPin);
-          }
-
           requireValue(Array.isArray(data.positions) && data.positions.length === GRID_SIZE, 'BAD_PAYLOAD', 400, `Informe os ${GRID_SIZE} pilotos do grid.`);
 
           const validDrivers = new Set(
@@ -690,6 +783,12 @@ export class ChampionshipHub extends DurableObject {
               ...computed
             };
           });
+
+          const existingResult = this.sql.exec(
+            'SELECT id FROM RaceResults WHERE championship_id = ? AND round_id = ?',
+            champId,
+            roundId
+          ).toArray()[0];
 
           const resultId = existingResult?.id || `res-${crypto.randomUUID().slice(0, 12)}`;
           const resultDate = data.date
@@ -816,18 +915,15 @@ export class ChampionshipHub extends DurableObject {
             images: data.images
           });
 
-          // Reserva lock curto e descarta imediatamente qualquer referência em memória (zero persistência de imagem).
           const imageCount = data.images.length;
           extraResult = {
-            status: 'READY_FOR_GEMINI_VISION_PHASE_2',
+            status: 'READY_FOR_GEMINI_VISION',
             roundId,
             captureScope: data.captureScope,
             imagesReceivedInMemory: imageCount,
             imagesDiscardedImmediately: true,
             persistedInDatabase: false,
-            pipelineSteps: VISION_PIPELINE_STEPS,
-            message:
-              'Contrato validado no backend e imagens descartadas da memória sem armazenamento. A extração automática via Gemini Vision será ativada na próxima etapa.'
+            pipelineSteps: VISION_PIPELINE_STEPS
           };
           break;
         }
@@ -846,7 +942,6 @@ export class ChampionshipHub extends DurableObject {
           nextVersion,
           now
         );
-        // Mantém histórico enxuto das últimas 256 requisições para idempotência
         this.sql.exec(
           `DELETE FROM ProcessedRequests
            WHERE request_id NOT IN (
@@ -855,6 +950,23 @@ export class ChampionshipHub extends DurableObject {
         );
       }
     });
+
+    if (deletedChampionship) {
+      for (const ws of this.ctx.getWebSockets()) {
+        this.sendWs(ws, {
+          v: PROTOCOL_VERSION,
+          type: 'deleted',
+          event
+        });
+      }
+      return {
+        duplicate: false,
+        changed: true,
+        event,
+        extra: extraResult,
+        state: null
+      };
+    }
 
     const state = this.buildSnapshot();
     if (event) {
@@ -881,6 +993,7 @@ export class ChampionshipHub extends DurableObject {
   }
 
   broadcast(state = null, event = null) {
+    if (!state && !this.isInitialized()) return;
     const snapshot = state || this.buildSnapshot();
     for (const ws of this.ctx.getWebSockets()) {
       this.sendWs(ws, {
@@ -890,6 +1003,10 @@ export class ChampionshipHub extends DurableObject {
         event
       });
     }
+  }
+
+  async createChampionshipHttp(payload) {
+    return this.ctx.blockConcurrencyWhile(async () => this.initializeNewChampionship(payload));
   }
 
   async handleHttpAction(payload) {
@@ -902,6 +1019,7 @@ export class ChampionshipHub extends DurableObject {
 
   async acquireVisionContext({ lockId, championshipId = null, roundId }) {
     return this.ctx.blockConcurrencyWhile(async () => {
+      requireValue(this.isInitialized(), 'CHAMPIONSHIP_NOT_FOUND', 404);
       const safeLockId = validateRequestId(lockId);
       const champId = sanitizeText(championshipId || this.getActiveChampionshipId(), 64);
       const safeRoundId = sanitizeText(roundId, 64);
@@ -912,7 +1030,7 @@ export class ChampionshipHub extends DurableObject {
         this.sql.exec('DELETE FROM RoundSubmissionLocks WHERE expires_at <= ?', now);
 
         const round = this.sql.exec(
-          `SELECT r.id, r.round_number, r.status, c.name AS circuit_name, c.grand_prix
+          `SELECT r.id, r.round_number, r.status, c.short_name, c.name AS circuit_name, c.grand_prix
            FROM ChampionshipRounds r
            INNER JOIN Circuits c ON c.id = r.circuit_id
            WHERE r.id = ? AND r.championship_id = ?`,
@@ -938,11 +1056,16 @@ export class ChampionshipHub extends DurableObject {
         );
 
         const participants = this.sql.exec(
-          `SELECT id, name, driver_id AS driverId
+          `SELECT id, name, photo_name, driver_id AS driverId
            FROM Participants
            WHERE championship_id = ? AND status = 'ACTIVE'`,
           champId
-        ).toArray();
+        ).toArray().map((p) => ({
+          id: p.id,
+          name: p.photo_name || p.name,
+          photoName: p.photo_name || p.name,
+          driverId: p.driverId
+        }));
 
         const priorQualRows = this.sql.exec(
           `SELECT p.driver_id, p.qualifying_position
@@ -960,11 +1083,12 @@ export class ChampionshipHub extends DurableObject {
 
         contextData = {
           championshipId: champId,
+          code: this.getChampionshipCode(),
           round: {
             id: round.id,
             roundNumber: round.round_number,
             status: round.status,
-            circuitName: round.circuit_name,
+            circuitName: round.short_name || round.circuit_name,
             grandPrix: round.grand_prix
           },
           participants,
@@ -991,6 +1115,12 @@ export class ChampionshipHub extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === '/v1/ws') {
+      if (!this.isInitialized()) {
+        return Response.json(
+          { v: PROTOCOL_VERSION, code: 'CHAMPIONSHIP_NOT_FOUND', message: 'Campeonato não encontrado para este código.' },
+          { status: 404 }
+        );
+      }
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
         return new Response('Cabeçalho Upgrade: websocket obrigatório.', { status: 426 });
       }
@@ -1048,7 +1178,7 @@ export class ChampionshipHub extends DurableObject {
         });
       } catch (error) {
         const payload = formatError(error, envelope?.id || null);
-        if (error instanceof AppError && error.code === 'STALE_STATE') {
+        if (error instanceof AppError && error.code === 'STALE_STATE' && this.isInitialized()) {
           payload.state = this.buildSnapshot();
         }
         this.sendWs(ws, payload);
@@ -1063,7 +1193,9 @@ export class ChampionshipHub extends DurableObject {
       } catch {
         // Socket já encerrado
       }
-      this.broadcast(null, { type: 'presence-updated' });
+      if (this.isInitialized()) {
+        this.broadcast(null, { type: 'presence-updated' });
+      }
     });
   }
 
@@ -1074,7 +1206,9 @@ export class ChampionshipHub extends DurableObject {
       } catch {
         // Socket já encerrado
       }
-      this.broadcast(null, { type: 'presence-updated' });
+      if (this.isInitialized()) {
+        this.broadcast(null, { type: 'presence-updated' });
+      }
     });
   }
 }

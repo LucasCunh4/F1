@@ -1,30 +1,14 @@
-// Módulo de sincronização em tempo real (WebSocket + fallback HTTP REST).
+// Módulo de sincronização em tempo real (WebSocket + HTTP REST) isolado por código de campeonato.
 // O banco SQLite no Durable Object é a única fonte oficial de verdade.
-// Nenhum resultado oficial é gravado ou lido de localStorage.
 
 import {
   getApiBaseUrl,
-  getServerBaseUrl,
   getWebSocketUrl,
-  getEffectiveActorName,
-  getStoredAdminPin,
-  clearStoredAdminPin
+  extractChampionshipCode,
+  getEffectiveActorName
 } from './config.mjs';
 
 const PROTOCOL_VERSION = 1;
-
-const ADMIN_PROTECTED_COMMANDS = new Set([
-  'create-championship',
-  'select-championship',
-  'update-championship',
-  'upsert-participant',
-  'remove-participant',
-  'add-round',
-  'update-round',
-  'reorder-rounds',
-  'remove-round',
-  'delete-round-result'
-]);
 
 function createUid() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -35,8 +19,9 @@ function createUid() {
 
 export function createRealtimeClient() {
   let socket = null;
+  let activeCode = '';
   let officialState = null;
-  let connectionStatus = 'idle'; // 'idle' | 'connecting' | 'connected' | 'http-ready' | 'reconnecting' | 'offline'
+  let connectionStatus = 'idle'; // 'idle' | 'connecting' | 'connected' | 'http-ready' | 'reconnecting' | 'offline' | 'not-found'
   let lastError = '';
   let epoch = 0;
   let reconnectTimer = null;
@@ -46,10 +31,10 @@ export function createRealtimeClient() {
 
   function notify(event = null) {
     const snapshot = {
+      code: activeCode,
       state: officialState,
       status: connectionStatus,
       error: lastError,
-      serverUrl: getServerBaseUrl(),
       event
     };
     listeners.forEach((fn) => {
@@ -65,8 +50,8 @@ export function createRealtimeClient() {
     if (!nextState) return;
     if (
       !officialState ||
-      nextState.version >= officialState.version ||
-      nextState.activeChampionship?.id !== officialState.activeChampionship?.id
+      nextState.code !== officialState.code ||
+      nextState.version >= officialState.version
     ) {
       officialState = nextState;
     }
@@ -81,32 +66,18 @@ export function createRealtimeClient() {
     pendingCommands.clear();
   }
 
-  async function fetchJson(
-    path,
-    { method = 'GET', body = null, timeoutMs = 12000, adminPin = null, includeStoredAdminPin = false } = {}
-  ) {
+  async function fetchJson(path, { method = 'GET', body = null, timeoutMs = 12000 } = {}) {
     const base = getApiBaseUrl();
     const url = `${base}${path}`;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
-
-    const headers = {};
-    if (body !== null && body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-    const effectivePin = adminPin !== null && adminPin !== undefined
-      ? String(adminPin).trim()
-      : (includeStoredAdminPin ? getStoredAdminPin() : '');
-    if (effectivePin) {
-      headers['X-Admin-Pin'] = effectivePin;
-    }
 
     try {
       const response = await fetch(url, {
         method,
         cache: 'no-store',
         signal: controller.signal,
-        headers: Object.keys(headers).length > 0 ? headers : undefined,
+        headers: body !== null && body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
         body: body !== null && body !== undefined ? JSON.stringify(body) : undefined
       });
       const rawText = await response.text();
@@ -114,21 +85,15 @@ export function createRealtimeClient() {
       try {
         data = rawText ? JSON.parse(rawText) : null;
       } catch {
-        const parseErr = new Error('Resposta inesperada do servidor. Tente novamente em instantes.');
+        const parseErr = new Error('Resposta inesperada do servidor.');
         parseErr.code = 'NON_JSON_RESPONSE';
         parseErr.httpStatus = response.status;
-        parseErr.upstreamMessage = rawText.replace(/\s+/g, ' ').slice(0, 200) || `HTTP ${response.status} sem JSON`;
+        parseErr.upstreamMessage = rawText.replace(/\s+/g, ' ').slice(0, 200) || `HTTP ${response.status}`;
         throw parseErr;
       }
       if (!response.ok) {
         if (data?.state) {
           applyIncomingState(data.state);
-        }
-        if (
-          includeStoredAdminPin &&
-          (data?.code === 'ADMIN_PIN_INVALID' || data?.code === 'ADMIN_PIN_REQUIRED')
-        ) {
-          clearStoredAdminPin();
         }
         const err = new Error(data?.message || 'Falha na comunicação com o servidor.');
         err.code = data?.code || 'HTTP_ERROR';
@@ -142,12 +107,12 @@ export function createRealtimeClient() {
       return data;
     } catch (err) {
       if (err?.name === 'AbortError') {
-        const timeoutErr = new Error('Tempo limite excedido aguardando o servidor. Verifique sua conexão e tente novamente.');
+        const timeoutErr = new Error('Tempo limite excedido aguardando o servidor.');
         timeoutErr.code = 'TIMEOUT';
         throw timeoutErr;
       }
       if (err?.code) throw err;
-      throw new Error(err?.message || 'Falha de rede ao comunicar com o servidor Cloudflare Workers.');
+      throw new Error(err?.message || 'Sem conexão com o servidor.');
     } finally {
       clearTimeout(timeout);
     }
@@ -155,6 +120,7 @@ export function createRealtimeClient() {
 
   function scheduleReconnect() {
     clearTimeout(reconnectTimer);
+    if (!activeCode) return;
     if (reconnectAttempts >= 6) {
       connectionStatus = officialState ? 'http-ready' : 'offline';
       notify();
@@ -165,14 +131,56 @@ export function createRealtimeClient() {
     notify();
     const delay = Math.min(6000, 500 * (2 ** (reconnectAttempts - 1)));
     reconnectTimer = setTimeout(() => {
-      connect();
+      if (activeCode) connect(activeCode);
     }, delay);
   }
 
-  async function connect() {
+  function disconnect() {
+    epoch += 1;
+    clearTimeout(reconnectTimer);
+    rejectAllPending('Desconectado do campeonato.');
+    if (socket) {
+      try {
+        socket.close(1000, 'Troca de campeonato');
+      } catch {}
+      socket = null;
+    }
+    activeCode = '';
+    officialState = null;
+    connectionStatus = 'idle';
+    lastError = '';
+    reconnectAttempts = 0;
+    notify({ type: 'disconnected' });
+  }
+
+  async function createChampionship({ name, season = 2025, circuitIds, creator }) {
+    return fetchJson('/v1/championships', {
+      method: 'POST',
+      timeoutMs: 15000,
+      body: { name, season, circuitIds, creator }
+    });
+  }
+
+  async function fetchChampionshipByCode(rawCode) {
+    const code = extractChampionshipCode(rawCode);
+    if (!code) {
+      const err = new Error('Informe um código válido com 6 caracteres.');
+      err.code = 'CODE_REQUIRED';
+      throw err;
+    }
+    return fetchJson(`/v1/championships/${encodeURIComponent(code)}`);
+  }
+
+  async function connect(rawCode, { initialSnapshot = null } = {}) {
+    const code = extractChampionshipCode(rawCode);
+    if (!code) {
+      disconnect();
+      return false;
+    }
+
     const generation = ++epoch;
     clearTimeout(reconnectTimer);
-    rejectAllPending('Reconectando ao servidor...');
+    rejectAllPending('Reconectando...');
     if (socket) {
       try {
         socket.close(1000, 'Reconexão');
@@ -180,29 +188,41 @@ export function createRealtimeClient() {
       socket = null;
     }
 
-    connectionStatus = 'connecting';
+    activeCode = code;
     lastError = '';
-    notify();
-
-    // Carrega snapshot inicial via HTTP para exibição imediata
-    try {
-      const initial = await fetchJson('/v1/state');
-      if (generation !== epoch) return;
-      officialState = initial;
+    if (initialSnapshot && initialSnapshot.code === code) {
+      officialState = initialSnapshot;
       connectionStatus = 'http-ready';
       notify({ type: 'initial-sync' });
-    } catch (err) {
-      if (generation !== epoch) return;
-      connectionStatus = 'offline';
-      lastError = err.message || 'Servidor oficial inacessível no momento.';
+    } else {
+      officialState = null;
+      connectionStatus = 'connecting';
       notify();
-      scheduleReconnect();
-      return;
+      try {
+        const initial = await fetchJson(`/v1/state?code=${encodeURIComponent(code)}`);
+        if (generation !== epoch) return false;
+        officialState = initial;
+        connectionStatus = 'http-ready';
+        notify({ type: 'initial-sync' });
+      } catch (err) {
+        if (generation !== epoch) return false;
+        if (err?.code === 'CHAMPIONSHIP_NOT_FOUND' || err?.httpStatus === 404) {
+          connectionStatus = 'not-found';
+          lastError = err.message || 'Campeonato não encontrado.';
+          notify({ type: 'not-found' });
+          return false;
+        }
+        connectionStatus = 'offline';
+        lastError = err.message || 'Servidor indisponível.';
+        notify();
+        scheduleReconnect();
+        return false;
+      }
     }
 
-    // Abre canal WebSocket em tempo real
+    // Abre canal WebSocket em tempo real exclusivo deste campeonato
     try {
-      const wsUrl = getWebSocketUrl();
+      const wsUrl = getWebSocketUrl(code);
       const ws = new WebSocket(wsUrl);
       socket = ws;
 
@@ -226,6 +246,11 @@ export function createRealtimeClient() {
           return;
         }
         if (msg.v !== PROTOCOL_VERSION) return;
+
+        if (msg.type === 'deleted') {
+          notify({ type: 'championship-deleted' });
+          return;
+        }
 
         if (msg.type === 'connected' || msg.type === 'state') {
           connectionStatus = 'connected';
@@ -272,45 +297,33 @@ export function createRealtimeClient() {
       });
 
       ws.addEventListener('error', () => {
-        if (generation !== epoch) return;
         // O evento close subsequente acionará a reconexão exponencial
       });
     } catch {
       connectionStatus = officialState ? 'http-ready' : 'offline';
       notify();
     }
+
+    return true;
   }
 
-  async function verifyAdminPin(pin) {
-    return fetchJson('/v1/admin/verify', {
-      method: 'POST',
-      adminPin: pin,
-      body: {}
-    });
-  }
+  async function sendCommand(type, data = {}, { useOptimisticVersion = true, codeOverride = null } = {}) {
+    const targetCode = extractChampionshipCode(codeOverride || activeCode);
+    if (!targetCode) {
+      throw new Error('Nenhum campeonato ativo selecionado.');
+    }
 
-  async function sendCommand(
-    type,
-    data = {},
-    { useOptimisticVersion = true, requiresAdmin = false, adminPin = null } = {}
-  ) {
     const id = createUid();
-    const expectedVersion = useOptimisticVersion && officialState ? officialState.version : null;
+    const isCurrent = targetCode === activeCode;
+    const expectedVersion = useOptimisticVersion && isCurrent && officialState ? officialState.version : null;
     const actorName = getEffectiveActorName(
+      targetCode,
       officialState?.participants || [],
       officialState?.drivers || []
     );
 
-    const storedPin = getStoredAdminPin();
-    const mustUseHttpWithPin =
-      requiresAdmin ||
-      ADMIN_PROTECTED_COMMANDS.has(type) ||
-      Boolean(adminPin) ||
-      (type === 'save-round-result' && Boolean(storedPin));
-
-    // Comandos protegidos sempre trafegam por HTTP para envio seguro do cabeçalho X-Admin-Pin
     if (
-      !mustUseHttpWithPin &&
+      isCurrent &&
       socket &&
       socket.readyState === WebSocket.OPEN &&
       connectionStatus === 'connected'
@@ -318,7 +331,7 @@ export function createRealtimeClient() {
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           pendingCommands.delete(id);
-          reject(new Error('Tempo limite excedido aguardando confirmação do servidor.'));
+          reject(new Error('Tempo limite excedido aguardando confirmação.'));
         }, 10000);
         pendingCommands.set(id, { resolve, reject, timer });
         socket.send(
@@ -334,35 +347,39 @@ export function createRealtimeClient() {
       });
     }
 
-    const response = await fetchJson('/v1/command', {
+    const response = await fetchJson(`/v1/command?code=${encodeURIComponent(targetCode)}`, {
       method: 'POST',
-      adminPin,
-      includeStoredAdminPin: true,
       body: {
         id,
+        code: targetCode,
         type,
         expectedVersion,
         actorName,
         data
       }
     });
-    if (response?.state) {
+    if (isCurrent && response?.state) {
       applyIncomingState(response.state, response.event || null);
     }
     return response;
   }
 
   async function prepareVisionUpload(payload) {
+    if (!activeCode) {
+      throw new Error('Nenhum campeonato ativo selecionado.');
+    }
     const id = createUid();
     const actorName = getEffectiveActorName(
+      activeCode,
       officialState?.participants || [],
       officialState?.drivers || []
     );
-    return fetchJson('/v1/vision/prepare', {
+    return fetchJson(`/v1/vision/prepare?code=${encodeURIComponent(activeCode)}`, {
       method: 'POST',
       timeoutMs: 58000,
       body: {
         id,
+        code: activeCode,
         actorName,
         ...payload
       }
@@ -371,20 +388,24 @@ export function createRealtimeClient() {
 
   if (typeof window !== 'undefined') {
     window.addEventListener('online', () => {
-      reconnectAttempts = 0;
-      connect();
+      if (activeCode) {
+        reconnectAttempts = 0;
+        connect(activeCode);
+      }
     });
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && ['offline', 'reconnecting'].includes(connectionStatus)) {
+      if (!document.hidden && activeCode && ['offline', 'reconnecting'].includes(connectionStatus)) {
         reconnectAttempts = 0;
-        connect();
+        connect(activeCode);
       }
     });
   }
 
   return {
+    createChampionship,
+    fetchChampionshipByCode,
     connect,
-    verifyAdminPin,
+    disconnect,
     sendCommand,
     prepareVisionUpload,
     subscribe(fn) {
@@ -393,10 +414,10 @@ export function createRealtimeClient() {
     },
     get current() {
       return {
+        code: activeCode,
         state: officialState,
         status: connectionStatus,
-        error: lastError,
-        serverUrl: getServerBaseUrl()
+        error: lastError
       };
     }
   };

@@ -163,11 +163,13 @@ export function computeChampionshipStandings({
   drivers.forEach((rawDriver, index) => {
     const driver = enrichDriverWithTeam(rawDriver, teamsMap);
     const participant = participantsByDriver.get(driver.id) || null;
+    const displayName = participant?.photoName || participant?.photo_name || participant?.name || driver.name;
     rowsByDriver.set(driver.id, {
       driverId: driver.id,
       code: driver.code,
       carNumber: driver.carNumber,
       driverName: driver.name,
+      displayName,
       nationality: driver.nationality,
       flag: driver.flag,
       teamId: driver.teamId,
@@ -176,7 +178,8 @@ export function computeChampionshipStandings({
       available: driver.available,
       isParticipant: Boolean(participant),
       participantId: participant?.id || null,
-      participantName: participant?.name || null,
+      participantName: participant?.photoName || participant?.photo_name || participant?.name || null,
+      photoName: participant?.photoName || participant?.photo_name || participant?.name || null,
       gridIndex: index,
       totalPoints: 0,
       wins: 0,
@@ -226,6 +229,101 @@ export function computeChampionshipStandings({
   }
 
   const sorted = Array.from(rowsByDriver.values()).sort(compareStandingsEntries);
+  const leaderPoints = sorted[0]?.totalPoints || 0;
+
+  return sorted.map((entry, idx) => {
+    const prev = idx > 0 ? sorted[idx - 1] : null;
+    const next = idx < sorted.length - 1 ? sorted[idx + 1] : null;
+    const tieNote =
+      entry.totalPoints > 0 || entry.racesDisputed > 0
+        ? explainTieBreak(entry, next) || (prev ? explainTieBreak(prev, entry) : null)
+        : null;
+
+    return {
+      ...entry,
+      position: idx + 1,
+      gapToLeader: idx === 0 ? 0 : leaderPoints - entry.totalPoints,
+      tieBreakNote: tieNote
+    };
+  });
+}
+
+/**
+ * Gera a classificação oficial de Construtores (10 equipes de 2025),
+ * derivada exclusivamente dos mesmos resultados oficiais e critérios FIA de desempate.
+ */
+export function computeConstructorStandings({
+  drivers = DRIVERS_2025,
+  teams = [],
+  participants = [],
+  raceResults = [],
+  racePositions = []
+}) {
+  const driverStandings = computeChampionshipStandings({
+    drivers,
+    teams,
+    participants,
+    raceResults,
+    racePositions
+  });
+
+  const teamsList = teams.length
+    ? teams.map((t, index) => ({
+        id: t.id,
+        name: t.name,
+        primaryColor: t.primaryColor || t.primary_color || '#888888',
+        gridIndex: index
+      }))
+    : Object.values(TEAMS_BY_ID).map((t, index) => ({
+        id: t.id,
+        name: t.name,
+        primaryColor: t.primaryColor,
+        gridIndex: index
+      }));
+
+  const rowsByTeam = new Map();
+  for (const team of teamsList) {
+    rowsByTeam.set(team.id, {
+      teamId: team.id,
+      teamName: team.name,
+      teamColor: team.primaryColor,
+      gridIndex: team.gridIndex,
+      totalPoints: 0,
+      wins: 0,
+      podiums: 0,
+      poles: 0,
+      fastestLaps: 0,
+      racesFinished: 0,
+      racesDisputed: 0,
+      positionCounts: createEmptyPositionCounts(),
+      drivers: []
+    });
+  }
+
+  for (const row of driverStandings) {
+    const teamRow = rowsByTeam.get(row.teamId);
+    if (!teamRow) continue;
+    teamRow.totalPoints += row.totalPoints;
+    teamRow.wins += row.wins;
+    teamRow.podiums += row.podiums;
+    teamRow.poles += row.poles;
+    teamRow.fastestLaps += row.fastestLaps;
+    teamRow.racesFinished += row.racesFinished;
+    teamRow.racesDisputed = Math.max(teamRow.racesDisputed, row.racesDisputed);
+    for (let pos = 1; pos <= GRID_SIZE; pos += 1) {
+      teamRow.positionCounts[pos] += row.positionCounts[pos] || 0;
+    }
+    teamRow.drivers.push({
+      driverId: row.driverId,
+      driverName: row.driverName,
+      displayName: row.displayName,
+      isParticipant: row.isParticipant,
+      participantName: row.participantName,
+      points: row.totalPoints
+    });
+  }
+
+  const sorted = Array.from(rowsByTeam.values()).sort(compareStandingsEntries);
   const leaderPoints = sorted[0]?.totalPoints || 0;
 
   return sorted.map((entry, idx) => {
@@ -475,6 +573,7 @@ export function computeParticipantStatistics({
     participant: {
       id: participant.id,
       name: participant.name,
+      photoName: participant.photoName || participant.photo_name || participant.name,
       status: participant.status || 'ACTIVE'
     },
     driver,

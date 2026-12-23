@@ -1,9 +1,8 @@
-// Modelagem SQLite do Durable Object para o F1 25 Campeonato.
+// Modelagem SQLite do Durable Object isolado por campeonato para o F1 25 Campeonato.
 // Nenhuma imagem ou binário é armazenado no SQLite (as fotos são processadas em memória e descartadas).
 
 import { TEAMS_2025, DRIVERS_2025 } from '../../shared/grid-2025.mjs';
 import { CIRCUITS_CATALOG } from '../../shared/circuits.mjs';
-import { DEFAULT_SCORING_CONFIG } from '../../shared/scoring.mjs';
 
 export const DEFAULT_CHAMPIONSHIP_ID = 'champ-f125-oficial';
 
@@ -31,6 +30,7 @@ export function initializeDatabase(sql, transactionSync) {
 
     CREATE TABLE IF NOT EXISTS Championships (
       id TEXT PRIMARY KEY,
+      code TEXT,
       name TEXT NOT NULL,
       season INTEGER NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'PLANNED', 'FINISHED')),
@@ -59,6 +59,7 @@ export function initializeDatabase(sql, transactionSync) {
     CREATE TABLE IF NOT EXISTS Participants (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      photo_name TEXT,
       driver_id TEXT NOT NULL REFERENCES Drivers(id) ON UPDATE CASCADE,
       championship_id TEXT NOT NULL REFERENCES Championships(id) ON DELETE CASCADE,
       status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE', 'INACTIVE')),
@@ -68,10 +69,12 @@ export function initializeDatabase(sql, transactionSync) {
     CREATE TABLE IF NOT EXISTS Circuits (
       id TEXT PRIMARY KEY,
       slug TEXT UNIQUE NOT NULL,
+      short_name TEXT,
       name TEXT NOT NULL,
       grand_prix TEXT NOT NULL,
       country TEXT NOT NULL,
-      flag TEXT NOT NULL
+      flag TEXT NOT NULL,
+      is_inverted INTEGER NOT NULL DEFAULT 0 CHECK(is_inverted IN (0, 1))
     );
 
     CREATE TABLE IF NOT EXISTS ChampionshipRounds (
@@ -117,7 +120,25 @@ export function initializeDatabase(sql, transactionSync) {
     CREATE INDEX IF NOT EXISTS idx_positions_driver ON RacePositions(driver_id);
   `);
 
-  // Migração segura para bancos SQLite existentes sem a coluna submitted_by
+  // Migrações seguras para bancos SQLite existentes
+  const champCols = sql.exec("SELECT name FROM pragma_table_info('Championships')").toArray();
+  if (!champCols.some((c) => c.name === 'code')) {
+    sql.exec('ALTER TABLE Championships ADD COLUMN code TEXT;');
+  }
+
+  const partCols = sql.exec("SELECT name FROM pragma_table_info('Participants')").toArray();
+  if (!partCols.some((c) => c.name === 'photo_name')) {
+    sql.exec('ALTER TABLE Participants ADD COLUMN photo_name TEXT;');
+  }
+
+  const circuitCols = sql.exec("SELECT name FROM pragma_table_info('Circuits')").toArray();
+  if (!circuitCols.some((c) => c.name === 'short_name')) {
+    sql.exec('ALTER TABLE Circuits ADD COLUMN short_name TEXT;');
+  }
+  if (!circuitCols.some((c) => c.name === 'is_inverted')) {
+    sql.exec('ALTER TABLE Circuits ADD COLUMN is_inverted INTEGER NOT NULL DEFAULT 0;');
+  }
+
   const raceResultCols = sql.exec("SELECT name FROM pragma_table_info('RaceResults')").toArray();
   if (!raceResultCols.some((c) => c.name === 'submitted_by')) {
     sql.exec('ALTER TABLE RaceResults ADD COLUMN submitted_by TEXT;');
@@ -163,47 +184,30 @@ export function initializeDatabase(sql, transactionSync) {
 
     for (const circuit of CIRCUITS_CATALOG) {
       sql.exec(
-        `INSERT INTO Circuits (id, slug, name, grand_prix, country, flag)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO Circuits (id, slug, short_name, name, grand_prix, country, flag, is_inverted)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            slug = excluded.slug,
+           short_name = excluded.short_name,
            name = excluded.name,
            grand_prix = excluded.grand_prix,
            country = excluded.country,
-           flag = excluded.flag`,
+           flag = excluded.flag,
+           is_inverted = excluded.is_inverted`,
         circuit.id,
         circuit.slug,
+        circuit.shortName,
         circuit.name,
         circuit.grandPrix,
         circuit.country,
-        circuit.flag
-      );
-    }
-
-    const existingChamp = sql.exec('SELECT id FROM Championships LIMIT 1').toArray()[0];
-    if (!existingChamp) {
-      const nowIso = new Date().toISOString();
-      sql.exec(
-        `INSERT INTO Championships (id, name, season, status, scoring_config, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-        DEFAULT_CHAMPIONSHIP_ID,
-        'Campeonato F1 25',
-        2025,
-        'ACTIVE',
-        JSON.stringify(DEFAULT_SCORING_CONFIG),
-        nowIso
+        circuit.flag,
+        circuit.isInverted ? 1 : 0
       );
     }
 
     const versionRow = sql.exec('SELECT value FROM HubMeta WHERE key = ?', 'version').toArray()[0];
     if (!versionRow) {
       sql.exec('INSERT INTO HubMeta (key, value) VALUES (?, ?)', 'version', '1');
-    }
-
-    const activeRow = sql.exec('SELECT value FROM HubMeta WHERE key = ?', 'active_championship_id').toArray()[0];
-    if (!activeRow) {
-      const firstId = existingChamp?.id || DEFAULT_CHAMPIONSHIP_ID;
-      sql.exec('INSERT INTO HubMeta (key, value) VALUES (?, ?)', 'active_championship_id', firstId);
     }
   });
 }

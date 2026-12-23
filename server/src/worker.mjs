@@ -4,9 +4,9 @@ import {
   AppError,
   requireValue,
   isPlainObject,
-  formatError,
-  getConfiguredAdminPin,
-  verifyAdminPin
+  normalizeChampionshipCode,
+  generateChampionshipCode,
+  formatError
 } from './protocol.mjs';
 import {
   DEFAULT_GEMINI_MODEL,
@@ -16,7 +16,13 @@ import {
 
 export { ChampionshipHub } from './hub.mjs';
 
-const GLOBAL_HUB_NAME = 'f125-championship-hub-v1';
+function getHubByCode(env, rawCode) {
+  const code = normalizeChampionshipCode(rawCode);
+  return {
+    code,
+    hub: env.CHAMPIONSHIP_HUB.getByName(`f125-champ-${code}`)
+  };
+}
 
 async function readJsonBody(request) {
   requireValue(
@@ -66,7 +72,7 @@ function applyCors(response, origin) {
   headers.set('Vary', 'Origin');
   if (origin) {
     headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Admin-Pin');
+    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   }
   return new Response(response.body, {
@@ -102,6 +108,7 @@ export default {
     }
 
     const url = new URL(request.url);
+    let activeCode = url.searchParams.get('code') || null;
 
     try {
       if (url.pathname === '/health' && request.method === 'GET') {
@@ -110,62 +117,94 @@ export default {
             v: PROTOCOL_VERSION,
             app: 'f125-championship',
             status: 'ok',
+            multiChampionship: true,
             realtime: 'websocket',
             storage: 'durable-object-sqlite',
             geminiVisionPhase: 'active',
             geminiConfigured: Boolean(String(env.GEMINI_API_KEY || '').trim()),
-            geminiModel: String(env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL,
-            adminPinConfigured: Boolean(getConfiguredAdminPin(env))
+            geminiModel: String(env.GEMINI_MODEL || '').trim() || DEFAULT_GEMINI_MODEL
           }),
           origin
         );
       }
 
-      if (url.pathname === '/v1/admin/verify' && request.method === 'POST') {
-        let pin = request.headers.get('X-Admin-Pin') || '';
-        if (!pin && request.headers.get('Content-Type')?.toLowerCase().includes('application/json')) {
-          const body = await readJsonBody(request);
-          if (typeof body.pin === 'string') {
-            pin = body.pin;
+      // Criar novo campeonato isolado com código curto único de 6 caracteres
+      if (url.pathname === '/v1/championships' && request.method === 'POST') {
+        const body = await readJsonBody(request);
+        let created = null;
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const code = generateChampionshipCode();
+          const hub = env.CHAMPIONSHIP_HUB.getByName(`f125-champ-${code}`);
+          const res = await hub.createChampionshipHttp({
+            code,
+            name: body.name || 'Campeonato F1 25',
+            season: Number(body.season || 2025),
+            circuitIds: body.circuitIds || [],
+            creator: body.creator || null
+          });
+          if (!res.collision) {
+            created = res;
+            break;
           }
         }
-        verifyAdminPin(env, pin);
+        requireValue(created, 'INTERNAL_ERROR', 500, 'Não foi possível gerar um código único. Tente novamente.');
+        const inviteUrl = `${url.origin}/?code=${created.code}`;
         return applyCors(
-          Response.json({
-            v: PROTOCOL_VERSION,
-            ok: true,
-            admin: true
-          }),
+          Response.json(
+            {
+              v: PROTOCOL_VERSION,
+              code: created.code,
+              inviteUrl,
+              creatorParticipantId: created.creatorParticipantId,
+              state: created.state
+            },
+            { status: 201 }
+          ),
           origin
         );
       }
 
-      const hub = env.CHAMPIONSHIP_HUB.getByName(GLOBAL_HUB_NAME);
+      // Consultar campeonato pelo código: GET /v1/championships/:code
+      const champMatch = url.pathname.match(/^\/v1\/championships\/([^/]+)$/);
+      if (champMatch && request.method === 'GET') {
+        const { code, hub } = getHubByCode(env, decodeURIComponent(champMatch[1]));
+        activeCode = code;
+        const snapshot = await hub.getStateHttp();
+        return applyCors(Response.json(snapshot), origin);
+      }
 
+      // WebSocket em tempo real isolado por código: GET /v1/ws?code=XXXXXX
       if (url.pathname === '/v1/ws' && request.method === 'GET') {
+        const { code, hub } = getHubByCode(env, url.searchParams.get('code'));
+        activeCode = code;
         return await hub.fetch(request);
       }
 
+      // Snapshot HTTP por código: GET /v1/state?code=XXXXXX
       if (url.pathname === '/v1/state' && request.method === 'GET') {
+        const { code, hub } = getHubByCode(env, url.searchParams.get('code'));
+        activeCode = code;
         const championshipId = url.searchParams.get('championshipId') || null;
         const snapshot = await hub.getStateHttp(championshipId);
         return applyCors(Response.json(snapshot), origin);
       }
 
+      // Comandos transacionais por código (sem trava de PIN): POST /v1/command
       if (url.pathname === '/v1/command' && request.method === 'POST') {
         const body = await readJsonBody(request);
-        const adminPin = request.headers.get('X-Admin-Pin') || '';
+        const { code, hub } = getHubByCode(env, url.searchParams.get('code') || body.code);
+        activeCode = code;
         const result = await hub.handleHttpAction({
           id: body.id || crypto.randomUUID(),
           type: body.type,
           expectedVersion: Number.isSafeInteger(body.expectedVersion) ? body.expectedVersion : null,
           actorName: typeof body.actorName === 'string' ? body.actorName.slice(0, 60) : null,
-          adminPin,
           data: body.data || {}
         });
         return applyCors(Response.json({ v: PROTOCOL_VERSION, ...result }), origin);
       }
 
+      // Leitura de fotos por IA no contexto do campeonato específico: POST /v1/vision/prepare
       if (url.pathname === '/v1/vision/prepare' && request.method === 'POST') {
         if (!String(env.GEMINI_API_KEY || '').trim()) {
           throw new AppError(
@@ -176,6 +215,9 @@ export default {
         }
 
         const body = await readJsonBody(request);
+        const { code, hub } = getHubByCode(env, url.searchParams.get('code') || body.code);
+        activeCode = code;
+
         const lockId = String(body.id || crypto.randomUUID()).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64) || crypto.randomUUID();
         const transientImages = Array.isArray(body.images)
           ? body.images.map((img, idx) => {
@@ -193,7 +235,7 @@ export default {
           : [];
         body.images = null;
 
-        // Consulta apenas metadados/lock no Durable Object (nenhum byte de imagem entra no SQLite ou RPC)
+        // Consulta apenas metadados/grid humano/lock no Durable Object da liga (nenhum byte de imagem entra no SQLite)
         const context = await hub.acquireVisionContext({
           lockId,
           championshipId: body.championshipId || null,
@@ -213,6 +255,7 @@ export default {
           return applyCors(
             Response.json({
               v: PROTOCOL_VERSION,
+              code: context.code || code,
               roundId: context.round.id,
               championshipId: context.championshipId,
               vision: visionResult
@@ -248,9 +291,11 @@ export default {
         upstreamStatus: payload.upstreamStatus ?? null,
         upstreamMessage: payload.upstreamMessage || error?.message || null
       });
-      if (error instanceof AppError && error.code === 'STALE_STATE') {
-        const hub = env.CHAMPIONSHIP_HUB.getByName(GLOBAL_HUB_NAME);
-        payload.state = await hub.getStateHttp();
+      if (error instanceof AppError && error.code === 'STALE_STATE' && activeCode) {
+        try {
+          const { hub } = getHubByCode(env, activeCode);
+          payload.state = await hub.getStateHttp();
+        } catch {}
       }
       return applyCors(Response.json(payload, { status }), origin);
     }

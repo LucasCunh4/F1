@@ -121,6 +121,7 @@ const uiState = {
   visionCompressingSlot: null,
   visionAnalyzing: false,
   visionError: '',
+  visionErrorDetail: '',
   visionSummary: null,
   manualEditorOpen: false,
   manualSessionMode: 'FULL', // 'FULL' | 'QUALIFYING_ONLY'
@@ -1184,6 +1185,11 @@ function renderSubmitView() {
         <div class="vision-error-box" role="alert">
           <strong style="display:block;margin-bottom:3px">Não foi possível concluir a leitura automática</strong>
           <span>${escapeHtml(uiState.visionError)}</span>
+          ${uiState.visionErrorDetail ? `
+            <div class="tabular" style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.12);font-size:0.74rem;color:rgba(254,202,202,0.85);word-break:break-word">
+              ${escapeHtml(uiState.visionErrorDetail)}
+            </div>
+          ` : ''}
         </div>
       ` : ''}
 
@@ -1625,6 +1631,22 @@ function clearAllVisionPhotos() {
   }
 }
 
+function formatTechnicalVisionError(err) {
+  if (!err || typeof err !== 'object') return '';
+  const statusPart = err.upstreamStatus
+    ? `HTTP ${err.upstreamStatus}`
+    : (err.httpStatus ? `HTTP ${err.httpStatus}` : (err.code ? `Código ${err.code}` : ''));
+  const modelPart = Array.isArray(err.attemptedModels) && err.attemptedModels.length > 1
+    ? `modelos tentados: ${err.attemptedModels.join(', ')}`
+    : (err.model ? `modelo ${err.model}` : '');
+  const header = [statusPart, modelPart ? `(${modelPart})` : ''].filter(Boolean).join(' ');
+  const msg = err.upstreamMessage ? String(err.upstreamMessage).trim() : '';
+
+  if (!header && !msg) return '';
+  if (header && msg) return `Detalhe técnico: ${header} — ${msg}`;
+  return `Detalhe técnico: ${header || msg}`;
+}
+
 async function runGeminiVisionAnalysis() {
   if (uiState.visionAnalyzing) return;
   if (uiState.demoMode) {
@@ -1653,12 +1675,14 @@ async function runGeminiVisionAnalysis() {
     );
   } catch (err) {
     uiState.visionError = err.message || 'Revise as fotos selecionadas antes de enviar.';
+    uiState.visionErrorDetail = '';
     renderActiveTab();
     return;
   }
 
   uiState.visionAnalyzing = true;
   uiState.visionError = '';
+  uiState.visionErrorDetail = '';
   renderActiveTab();
 
   try {
@@ -1712,6 +1736,7 @@ async function runGeminiVisionAnalysis() {
   } catch (err) {
     uiState.visionError =
       err?.message || 'Não foi possível analisar as imagens agora. Tente novamente ou preencha a grade manualmente.';
+    uiState.visionErrorDetail = formatTechnicalVisionError(err);
     renderActiveTab();
   } finally {
     uiState.visionAnalyzing = false;

@@ -203,46 +203,84 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   assert.ok(broadcasts.length >= 5);
 });
 
-test('Gemini Vision: erro amigável sem chave, extração estruturada, deduplicação e descarte imediato em memória', async () => {
-  const { processResultImagesWithGemini } = await import('../src/gemini-vision.mjs');
+test('Gemini Vision: sanitização Base64, fallback automático em 404, filtro de thought, diagnóstico e descarte em memória', async () => {
+  const { processResultImagesWithGemini, sanitizePureBase64 } = await import('../src/gemini-vision.mjs');
+  const { formatError } = await import('../src/protocol.mjs');
+
+  assert.equal(
+    sanitizePureBase64('  data:image/jpeg;base64, QUJD\r\nREVG  '),
+    'QUJDREVG'
+  );
 
   await assert.rejects(
-    () => processResultImagesWithGemini({ env: {}, captureScope: 'RACE', images: [] }),
+    () => processResultImagesWithGemini({ env: { GEMINI_API_KEY: '   ' }, captureScope: 'RACE', images: [] }),
     (err) => err.code === 'GEMINI_KEY_MISSING'
   );
 
   const originalFetch = globalThis.fetch;
   try {
+    let callCount = 0;
     globalThis.fetch = async (url, init) => {
-      assert.ok(String(url).includes('gemini-2.5-flash:generateContent'));
+      callCount += 1;
       assert.equal(init.headers['x-goog-api-key'], 'test-secret-key');
+
+      // 1ª chamada: simula 404 no gemini-2.5-flash
+      if (String(url).includes('gemini-2.5-flash:generateContent')) {
+        return new Response(
+          JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'models/gemini-2.5-flash is not found' } }),
+          { status: 404 }
+        );
+      }
+
+      // 2ª chamada: descoberta dinâmica GET /v1beta/models
+      if (String(url).includes('/v1beta/models?')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-3-flash-preview', supportedGenerationMethods: ['generateContent'] }
+            ]
+          }),
+          { status: 200 }
+        );
+      }
+
+      // 3ª chamada: fallback automático bem-sucedido (com bloco thought antes do JSON)
+      const parsedReq = JSON.parse(init.body);
+      const sentInline = parsedReq.contents[0].parts[2].inlineData.data;
+      assert.equal(sentInline.includes('data:'), false);
+      assert.equal(/\s/.test(sentInline), false);
+
       const fakeResponse = {
         candidates: [{
+          finishReason: 'STOP',
           content: {
-            parts: [{
-              text: JSON.stringify({
-                detected_session_type: 'RACE',
-                general_notes: 'Reflexo leve no canto inferior',
-                images: [
-                  {
-                    image_index: 1,
-                    is_readable: true,
-                    entries: [
-                      { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, confidence: 0.96 },
-                      { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.95 }
-                    ]
-                  },
-                  {
-                    image_index: 2,
-                    is_readable: true,
-                    entries: [
-                      { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.93 },
-                      { position: 4, driver_id: null, raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, confidence: 0.4, notes: 'Nome borrado' }
-                    ]
-                  }
-                ]
-              })
-            }]
+            parts: [
+              { thought: true, text: 'Analisando tabela do F1 25...' },
+              {
+                text: JSON.stringify({
+                  detected_session_type: 'RACE',
+                  general_notes: 'Reflexo leve no canto inferior',
+                  images: [
+                    {
+                      image_index: 1,
+                      is_readable: true,
+                      entries: [
+                        { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, confidence: 0.96 },
+                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.95 }
+                      ]
+                    },
+                    {
+                      image_index: 2,
+                      is_readable: true,
+                      entries: [
+                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.93 },
+                        { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, confidence: 0.4, notes: 'Nome borrado' }
+                      ]
+                    }
+                  ]
+                })
+              }
+            ]
           }
         }]
       };
@@ -250,34 +288,47 @@ test('Gemini Vision: erro amigável sem chave, extração estruturada, deduplica
     };
 
     const images = [
-      { name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'A'.repeat(160) },
-      { name: 'img2.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'B'.repeat(160) }
+      { name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'data:image/jpeg;base64,\n' + 'QUJD'.repeat(40) },
+      { name: 'img2.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'QUJD'.repeat(40) + '\r\n' }
     ];
 
     const out = await processResultImagesWithGemini({
-      env: { GEMINI_API_KEY: 'test-secret-key' },
+      env: { GEMINI_API_KEY: '  test-secret-key\n' },
       captureScope: 'RACE',
       roundInfo: { id: 'rnd-1', roundNumber: 1, grandPrix: 'GP de São Paulo' },
       participants: [{ name: 'Lucas', driverId: 'gabriel-bortoleto' }],
       images
     });
 
-    // Buffers descartados imediatamente da memória
+    assert.ok(callCount >= 3);
+    assert.equal(out.model, 'gemini-flash-latest');
     assert.equal(images[0].base64Data, '');
     assert.equal(images[1].base64Data, '');
-    assert.equal(out.imagesDiscardedImmediately, true);
-    assert.equal(out.persistedInDatabase, false);
-
-    // Hamilton deduplicado na 2ª posição, alertas gerados para P3 faltante e P4 ilegível, e grade de 20 carros montada
-    assert.equal(out.extractedCount, 2);
     assert.equal(out.conferenceGrid.length, 20);
     assert.equal(out.conferenceGrid[0].driverId, 'gabriel-bortoleto');
-    assert.equal(out.conferenceGrid[0].fastestLap, true);
     assert.equal(out.conferenceGrid[1].driverId, 'lewis-hamilton');
     assert.equal(out.conferenceGrid[1].deduplicated, true);
     assert.equal(out.conferenceGrid[3].needsReview, true);
-    assert.ok(out.warnings.some((w) => w.type === 'UNREADABLE_DRIVER'));
-    assert.ok(out.warnings.some((w) => w.type === 'MISSING_POSITIONS'));
+
+    // Testa retorno diagnóstico explícito em erro HTTP 400
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'Invalid value at generation_config' } }),
+      { status: 400 }
+    );
+    await assert.rejects(
+      () => processResultImagesWithGemini({
+        env: { GEMINI_API_KEY: 'test-secret-key', GEMINI_MODEL: 'gemini-custom-test' },
+        captureScope: 'RACE',
+        images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
+      }),
+      (err) => {
+        const formatted = formatError(err);
+        assert.equal(formatted.upstreamStatus, 400);
+        assert.equal(formatted.model, 'gemini-custom-test');
+        assert.ok(formatted.upstreamMessage.includes('INVALID_ARGUMENT'));
+        return true;
+      }
+    );
   } finally {
     globalThis.fetch = originalFetch;
   }

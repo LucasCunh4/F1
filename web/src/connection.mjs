@@ -74,11 +74,16 @@ export function createRealtimeClient() {
         headers: body ? { 'Content-Type': 'application/json' } : undefined,
         body: body ? JSON.stringify(body) : undefined
       });
+      const rawText = await response.text();
       let data = null;
       try {
-        data = await response.json();
+        data = rawText ? JSON.parse(rawText) : null;
       } catch {
-        throw new Error('Resposta inesperada do servidor. Tente novamente em instantes.');
+        const parseErr = new Error('Resposta inesperada do servidor. Tente novamente em instantes.');
+        parseErr.code = 'NON_JSON_RESPONSE';
+        parseErr.httpStatus = response.status;
+        parseErr.upstreamMessage = rawText.replace(/\s+/g, ' ').slice(0, 200) || `HTTP ${response.status} sem JSON`;
+        throw parseErr;
       }
       if (!response.ok) {
         if (data?.state) {
@@ -86,6 +91,11 @@ export function createRealtimeClient() {
         }
         const err = new Error(data?.message || 'Falha na comunicação com o servidor.');
         err.code = data?.code || 'HTTP_ERROR';
+        err.httpStatus = response.status;
+        err.upstreamStatus = data?.upstreamStatus ?? null;
+        err.model = data?.model ?? null;
+        err.upstreamMessage = data?.upstreamMessage ?? null;
+        err.attemptedModels = Array.isArray(data?.attemptedModels) ? data.attemptedModels : null;
         throw err;
       }
       return data;

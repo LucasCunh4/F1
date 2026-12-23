@@ -27,10 +27,16 @@ export const ERROR_MESSAGES = Object.freeze({
 });
 
 export class AppError extends Error {
-  constructor(code = 'BAD_PAYLOAD', customMessage = null, status = 400) {
+  constructor(code = 'BAD_PAYLOAD', customMessage = null, status = 400, details = null) {
     super(customMessage || ERROR_MESSAGES[code] || ERROR_MESSAGES.BAD_PAYLOAD);
     this.code = code;
     this.status = status;
+    if (details && typeof details === 'object') {
+      this.upstreamStatus = details.upstreamStatus ?? null;
+      this.model = details.model ?? null;
+      this.upstreamMessage = details.upstreamMessage ? String(details.upstreamMessage).slice(0, 320) : null;
+      this.attemptedModels = Array.isArray(details.attemptedModels) ? details.attemptedModels : null;
+    }
   }
 }
 
@@ -82,14 +88,41 @@ export function parseWsEnvelope(raw) {
   };
 }
 
+function scrubSecrets(text) {
+  return String(text || '')
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]')
+    .replace(/key=[^&\s]+/gi, 'key=[REDACTED]')
+    .slice(0, 320);
+}
+
 export function formatError(error, id = null) {
-  const code = error instanceof AppError ? error.code : 'INTERNAL_ERROR';
-  const message = error instanceof AppError ? error.message : ERROR_MESSAGES.INTERNAL_ERROR;
-  return {
+  const isApp = error instanceof AppError;
+  const code = isApp ? error.code : 'INTERNAL_ERROR';
+  const message = isApp ? error.message : ERROR_MESSAGES.INTERNAL_ERROR;
+  const payload = {
     v: PROTOCOL_VERSION,
     type: 'error',
     id,
     code,
     message
   };
+
+  if (isApp) {
+    if (error.upstreamStatus !== null && error.upstreamStatus !== undefined) {
+      payload.upstreamStatus = error.upstreamStatus;
+    }
+    if (error.model) {
+      payload.model = error.model;
+    }
+    if (error.upstreamMessage) {
+      payload.upstreamMessage = scrubSecrets(error.upstreamMessage);
+    }
+    if (Array.isArray(error.attemptedModels) && error.attemptedModels.length > 0) {
+      payload.attemptedModels = error.attemptedModels;
+    }
+  } else if (error?.message) {
+    payload.upstreamMessage = scrubSecrets(error.message);
+  }
+
+  return payload;
 }

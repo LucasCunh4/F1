@@ -8,6 +8,7 @@ import {
 } from './protocol.mjs';
 import {
   DEFAULT_GEMINI_MODEL,
+  sanitizePureBase64,
   processResultImagesWithGemini
 } from './gemini-vision.mjs';
 
@@ -54,15 +55,6 @@ async function readJsonBody(request) {
     if (err instanceof AppError) throw err;
     throw new AppError('BAD_PAYLOAD');
   }
-}
-
-function stripBase64Prefix(raw) {
-  const str = String(raw || '').trim();
-  const commaIdx = str.indexOf(',');
-  if (str.startsWith('data:') && commaIdx >= 0) {
-    return str.slice(commaIdx + 1).trim();
-  }
-  return str;
 }
 
 function applyCors(response, origin) {
@@ -163,8 +155,8 @@ export default {
         const lockId = String(body.id || crypto.randomUUID()).replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 64) || crypto.randomUUID();
         const transientImages = Array.isArray(body.images)
           ? body.images.map((img, idx) => {
-              const base64Data = stripBase64Prefix(img?.base64Data || img?.data || '');
-              const approxBytes = Number(img?.sizeBytes) || Math.ceil((base64Data.length * 3) / 4);
+              const base64Data = sanitizePureBase64(img?.base64Data || img?.data || '');
+              const approxBytes = Math.ceil((base64Data.length * 3) / 4);
               return {
                 name: String(img?.name || `captura-${idx + 1}.jpg`).slice(0, 80),
                 mimeType: String(img?.mimeType || 'image/jpeg'),
@@ -223,6 +215,15 @@ export default {
     } catch (error) {
       const status = error instanceof AppError ? error.status : 500;
       const payload = formatError(error);
+      console.error('[Worker] Falha na requisição', {
+        path: url.pathname,
+        method: request.method,
+        status,
+        code: payload.code,
+        model: payload.model || null,
+        upstreamStatus: payload.upstreamStatus ?? null,
+        upstreamMessage: payload.upstreamMessage || error?.message || null
+      });
       if (error instanceof AppError && error.code === 'STALE_STATE') {
         const hub = env.CHAMPIONSHIP_HUB.getByName(GLOBAL_HUB_NAME);
         payload.state = await hub.getStateHttp();

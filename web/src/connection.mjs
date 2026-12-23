@@ -295,7 +295,7 @@ export function createRealtimeClient() {
     const actorName = getClientActorLabel() || null;
     return fetchJson('/v1/vision/prepare', {
       method: 'POST',
-      timeoutMs: 45000,
+      timeoutMs: 58000,
       body: {
         id,
         actorName,

@@ -1,11 +1,11 @@
 // Redimensionamento e compressão de imagens no cliente via <canvas>.
-// Mantém nitidez de nomes, números e ícones de volta mais rápida (~1600px, JPEG 0.82)
-// evitando estouro de memória ou payload no Cloudflare Worker.
+// Mantém nitidez de nomes, números e ícones de volta mais rápida (máx. 1280px, JPEG 0.78)
+// acelerando o upload e a inferência visual no Cloudflare Worker / Gemini Vision.
 
 import { MAX_RAW_IMAGE_BYTES, MAX_IMAGE_BYTES } from '../../shared/vision-contract.mjs';
 
-const DEFAULT_MAX_DIMENSION = 1600;
-const DEFAULT_JPEG_QUALITY = 0.82;
+const DEFAULT_MAX_DIMENSION = 1280;
+const DEFAULT_JPEG_QUALITY = 0.78;
 
 function loadImageElement(objectUrl) {
   return new Promise((resolve, reject) => {

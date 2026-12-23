@@ -906,7 +906,7 @@ export class ChampionshipHub extends DurableObject {
            ON CONFLICT(round_id) DO UPDATE SET locked_by = excluded.locked_by, expires_at = excluded.expires_at`,
           safeRoundId,
           safeLockId,
-          now + 45000
+          now + 60000
         );
 
         const participants = this.sql.exec(

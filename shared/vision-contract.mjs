@@ -35,7 +35,7 @@ export const VISION_CAPTURE_SCOPES = Object.freeze([
 const ACCEPTED_SCOPE_IDS = new Set(['RACE', 'QUALIFYING', 'QUALIFYING_AND_RACE']);
 
 export const VISION_PIPELINE_STEPS = Object.freeze([
-  'Redimensionamento e compressão no cliente via <canvas> (máx. 1600px, JPEG 0.82) mantendo nomes e tempos nítidos.',
+  'Redimensionamento e compressão no cliente via <canvas> (máx. 1280px, JPEG 0.78) mantendo nomes e tempos nítidos.',
   'Envio temporário em memória de 1 ou 2 fotos ao endpoint /v1/vision/prepare no Cloudflare Worker.',
   'Extração estruturada com Gemini Vision (schema JSON estrito + catálogo oficial dos 20 pilotos de 2025).',
   'Descarte imediato dos bytes das imagens da memória logo após montar o JSON de resposta (zero persistência).',

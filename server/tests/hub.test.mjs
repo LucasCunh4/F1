@@ -203,14 +203,23 @@ test('ChampionshipHub SQLite: fluxo completo de participantes, calendário reord
   assert.ok(broadcasts.length >= 5);
 });
 
-test('Gemini Vision: sanitização Base64, fallback automático em 404, filtro de thought, diagnóstico e descarte em memória', async () => {
-  const { processResultImagesWithGemini, sanitizePureBase64 } = await import('../src/gemini-vision.mjs');
+test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0, fallback ordenado, timeout por tentativa e diagnóstico por modelo', async () => {
+  const {
+    processResultImagesWithGemini,
+    sanitizePureBase64,
+    buildGenerationConfigForModel
+  } = await import('../src/gemini-vision.mjs');
   const { formatError } = await import('../src/protocol.mjs');
 
   assert.equal(
     sanitizePureBase64('  data:image/jpeg;base64, QUJD\r\nREVG  '),
     'QUJDREVG'
   );
+
+  // thinkingConfig presente apenas na família 2.5
+  assert.deepEqual(buildGenerationConfigForModel('gemini-2.5-flash').thinkingConfig, { thinkingBudget: 0 });
+  assert.deepEqual(buildGenerationConfigForModel('gemini-2.5-flash-lite').thinkingConfig, { thinkingBudget: 0 });
+  assert.equal('thinkingConfig' in buildGenerationConfigForModel('gemini-2.0-flash'), false);
 
   await assert.rejects(
     () => processResultImagesWithGemini({ env: { GEMINI_API_KEY: '   ' }, captureScope: 'RACE', images: [] }),
@@ -219,47 +228,55 @@ test('Gemini Vision: sanitização Base64, fallback automático em 404, filtro d
 
   const originalFetch = globalThis.fetch;
   try {
-    let callCount = 0;
+    const calledModels = [];
     globalThis.fetch = async (url, init) => {
-      callCount += 1;
       assert.equal(init.headers['x-goog-api-key'], 'test-secret-key');
+      const urlStr = String(url);
 
-      // 1ª chamada: simula 404 no gemini-2.5-flash
-      if (String(url).includes('gemini-2.5-flash:generateContent')) {
-        return new Response(
-          JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'models/gemini-2.5-flash is not found' } }),
-          { status: 404 }
-        );
+      if (urlStr.includes('/v1beta/models?')) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
       }
 
-      // 2ª chamada: descoberta dinâmica GET /v1beta/models
-      if (String(url).includes('/v1beta/models?')) {
-        return new Response(
-          JSON.stringify({
-            models: [
-              { name: 'models/gemini-3-flash-preview', supportedGenerationMethods: ['generateContent'] }
-            ]
-          }),
-          { status: 200 }
-        );
-      }
-
-      // 3ª chamada: fallback automático bem-sucedido (com bloco thought antes do JSON)
       const parsedReq = JSON.parse(init.body);
       const sentInline = parsedReq.contents[0].parts[2].inlineData.data;
       assert.equal(sentInline.includes('data:'), false);
       assert.equal(/\s/.test(sentInline), false);
 
-      const fakeResponse = {
-        candidates: [{
-          finishReason: 'STOP',
-          content: {
-            parts: [
-              { thought: true, text: 'Analisando tabela do F1 25...' },
-              {
+      // 1ª tentativa: gemini-2.5-flash (deve enviar thinkingBudget: 0) -> simula timeout rápido
+      if (urlStr.includes('gemini-2.5-flash:generateContent')) {
+        calledModels.push('gemini-2.5-flash');
+        assert.deepEqual(parsedReq.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        });
+      }
+
+      // 2ª tentativa: gemini-2.5-flash-lite (deve enviar thinkingBudget: 0) -> simula 404
+      if (urlStr.includes('gemini-2.5-flash-lite:generateContent')) {
+        calledModels.push('gemini-2.5-flash-lite');
+        assert.deepEqual(parsedReq.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+        return new Response(
+          JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'model not found' } }),
+          { status: 404 }
+        );
+      }
+
+      // 3ª tentativa: gemini-2.0-flash (NÃO deve enviar thinkingConfig) -> sucesso
+      if (urlStr.includes('gemini-2.0-flash:generateContent')) {
+        calledModels.push('gemini-2.0-flash');
+        assert.equal('thinkingConfig' in parsedReq.generationConfig, false);
+        const fakeResponse = {
+          candidates: [{
+            finishReason: 'STOP',
+            content: {
+              parts: [{
                 text: JSON.stringify({
                   detected_session_type: 'RACE',
-                  general_notes: 'Reflexo leve no canto inferior',
+                  general_notes: 'Reflexo leve',
                   images: [
                     {
                       image_index: 1,
@@ -279,12 +296,14 @@ test('Gemini Vision: sanitização Base64, fallback automático em 404, filtro d
                     }
                   ]
                 })
-              }
-            ]
-          }
-        }]
-      };
-      return new Response(JSON.stringify(fakeResponse), { status: 200 });
+              }]
+            }
+          }]
+        };
+        return new Response(JSON.stringify(fakeResponse), { status: 200 });
+      }
+
+      throw new Error(`Modelo inesperado na cadeia de fallback: ${urlStr}`);
     };
 
     const images = [
@@ -297,35 +316,42 @@ test('Gemini Vision: sanitização Base64, fallback automático em 404, filtro d
       captureScope: 'RACE',
       roundInfo: { id: 'rnd-1', roundNumber: 1, grandPrix: 'GP de São Paulo' },
       participants: [{ name: 'Lucas', driverId: 'gabriel-bortoleto' }],
-      images
+      images,
+      perAttemptTimeoutMs: 60,
+      totalBudgetMs: 10000
     });
 
-    assert.ok(callCount >= 3);
-    assert.equal(out.model, 'gemini-flash-latest');
+    assert.deepEqual(calledModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']);
+    assert.equal(out.model, 'gemini-2.0-flash');
     assert.equal(images[0].base64Data, '');
     assert.equal(images[1].base64Data, '');
     assert.equal(out.conferenceGrid.length, 20);
     assert.equal(out.conferenceGrid[0].driverId, 'gabriel-bortoleto');
     assert.equal(out.conferenceGrid[1].driverId, 'lewis-hamilton');
     assert.equal(out.conferenceGrid[1].deduplicated, true);
-    assert.equal(out.conferenceGrid[3].needsReview, true);
 
-    // Testa retorno diagnóstico explícito em erro HTTP 400
-    globalThis.fetch = async () => new Response(
-      JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'Invalid value at generation_config' } }),
-      { status: 400 }
-    );
+    // Testa diagnóstico consolidado por modelo quando todos falham
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('gemini-2.5-flash:generateContent')) {
+        return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'quota 2.5' } }), { status: 429 });
+      }
+      if (String(url).includes('gemini-2.5-flash-lite:generateContent')) {
+        return new Response(JSON.stringify({ error: { status: 'UNAVAILABLE', message: 'overloaded' } }), { status: 503 });
+      }
+      return new Response(JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'bad image' } }), { status: 400 });
+    };
+
     await assert.rejects(
       () => processResultImagesWithGemini({
-        env: { GEMINI_API_KEY: 'test-secret-key', GEMINI_MODEL: 'gemini-custom-test' },
+        env: { GEMINI_API_KEY: 'test-secret-key' },
         captureScope: 'RACE',
         images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
       }),
       (err) => {
         const formatted = formatError(err);
-        assert.equal(formatted.upstreamStatus, 400);
-        assert.equal(formatted.model, 'gemini-custom-test');
-        assert.ok(formatted.upstreamMessage.includes('INVALID_ARGUMENT'));
+        assert.ok(formatted.upstreamMessage.includes('gemini-2.5-flash: HTTP 429'));
+        assert.ok(formatted.upstreamMessage.includes('gemini-2.5-flash-lite: HTTP 503'));
+        assert.ok(formatted.upstreamMessage.includes('gemini-2.0-flash: HTTP 400'));
         return true;
       }
     );

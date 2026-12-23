@@ -1,6 +1,6 @@
 // Integração oficial com a API REST do Gemini Vision (generateContent) em memória.
-// As imagens recebidas nunca são gravadas em SQLite, KV, R2 ou disco e têm suas
-// referências descartadas imediatamente ao término do processamento.
+// Otimizado para baixa latência (thinkingBudget: 0 na família 2.5, timeout individual
+// de 20s por modelo com orçamento total de 50s e descarte imediato das imagens em memória).
 
 import { DRIVERS_2025, TEAMS_BY_ID } from '../../shared/grid-2025.mjs';
 import {
@@ -11,18 +11,19 @@ import {
 import { AppError } from './protocol.mjs';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+// Ordem exata sem gemini-flash-latest para não repetir o mesmo modelo
 const FALLBACK_FLASH_MODELS = [
   'gemini-2.5-flash',
-  'gemini-flash-latest',
   'gemini-2.5-flash-lite',
   'gemini-2.0-flash'
 ];
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const GEMINI_TIMEOUT_MS = 40000;
+const PER_ATTEMPT_TIMEOUT_MS = 20000; // 20s por tentativa individual
+const TOTAL_BUDGET_MS = 50000; // Orçamento total máximo de 50s somando fallbacks
 
 // Schema estritamente compatível com a API REST v1beta do Gemini:
-// Apenas type, properties, items, enum e required (sem nullable, $schema, default ou additionalProperties).
+// Apenas type, properties, items, enum e required.
 const VISION_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   properties: {
@@ -83,7 +84,6 @@ export function sanitizePureBase64(raw) {
   if (/^data:/i.test(str) && commaIdx >= 0) {
     str = str.slice(commaIdx + 1);
   }
-  // Remove todos os espaços, quebras de linha (\r, \n) e converte Base64 URL-safe se houver
   str = str.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
   const mod = str.length % 4;
   if (mod === 2) str += '==';
@@ -105,43 +105,55 @@ function normalizeModelId(rawModel) {
     .trim();
 }
 
+export function isGemini25Family(modelId) {
+  return /^gemini-2\.5(?:-|$)/i.test(normalizeModelId(modelId));
+}
+
+export function buildGenerationConfigForModel(modelId) {
+  const config = {
+    temperature: 0.1,
+    responseMimeType: 'application/json',
+    responseSchema: VISION_RESPONSE_SCHEMA
+  };
+  // Desativa thinking SOMENTE em modelos da família 2.5 (modelos 2.0 rejeitam thinkingConfig com HTTP 400)
+  if (isGemini25Family(modelId)) {
+    config.thinkingConfig = { thinkingBudget: 0 };
+  }
+  return config;
+}
+
 function summarizeUpstreamErrorBody(rawBodyText) {
   const raw = String(rawBodyText || '').trim();
-  if (!raw) return 'Sem corpo de erro retornado pelo Gemini.';
+  if (!raw) return 'sem corpo de erro';
   try {
     const parsed = JSON.parse(raw);
     const err = parsed?.error;
     if (err && typeof err === 'object') {
       const statusTag = err.status ? `[${err.status}] ` : '';
       const msg = err.message || JSON.stringify(err);
-      return `${statusTag}${msg}`.slice(0, 300);
+      return `${statusTag}${msg}`.slice(0, 180);
     }
-  } catch {
-    // Corpo não-JSON (ex.: HTML 502/404 de proxy Google)
-  }
-  return raw.replace(/\s+/g, ' ').slice(0, 260);
+  } catch {}
+  return raw.replace(/\s+/g, ' ').slice(0, 160);
 }
 
-async function discoverActiveFlashModels(apiKey, signal) {
+async function discoverActiveFlashModels(apiKey, timeoutMs = 5000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1500, timeoutMs));
   try {
     const res = await fetch(`${GEMINI_API_BASE}?pageSize=100`, {
       method: 'GET',
-      signal,
+      signal: ctrl.signal,
       headers: {
         'x-goog-api-key': apiKey
       }
     });
-    if (!res.ok) {
-      console.error('[GeminiVision] Falha ao consultar lista dinâmica /v1beta/models', {
-        status: res.status
-      });
-      return [];
-    }
+    if (!res.ok) return [];
     const data = await res.json();
     const models = Array.isArray(data?.models) ? data.models : [];
-    const excludedTokens = ['tts', 'audio', 'imagen', 'image-generation', 'embedding', 'veo', 'aqa', 'bisheng', 'thinking-exp'];
+    const excludedTokens = ['tts', 'audio', 'imagen', 'image-generation', 'embedding', 'veo', 'aqa', 'bisheng', 'thinking-exp', 'flash-latest'];
 
-    const flashCandidates = models
+    return models
       .filter((m) => {
         const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
         if (!methods.includes('generateContent')) return false;
@@ -149,25 +161,12 @@ async function discoverActiveFlashModels(apiKey, signal) {
         if (!id.startsWith('gemini-') || !id.includes('flash')) return false;
         return !excludedTokens.some((tok) => id.includes(tok));
       })
-      .map((m) => normalizeModelId(m.name));
-
-    // Prioriza modelos estáveis (sem -exp) e versões mais recentes
-    flashCandidates.sort((a, b) => {
-      const aExp = a.includes('exp') ? 1 : 0;
-      const bExp = b.includes('exp') ? 1 : 0;
-      if (aExp !== bExp) return aExp - bExp;
-      const aLite = a.includes('lite') ? 1 : 0;
-      const bLite = b.includes('lite') ? 1 : 0;
-      if (aLite !== bLite) return aLite - bLite;
-      return b.localeCompare(a);
-    });
-
-    return flashCandidates.slice(0, 4);
-  } catch (err) {
-    console.error('[GeminiVision] Erro de rede ao descobrir modelos ativos', {
-      error: err?.message || String(err)
-    });
+      .map((m) => normalizeModelId(m.name))
+      .slice(0, 3);
+  } catch {
     return [];
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -175,71 +174,52 @@ function buildPromptText({ captureScope, roundInfo, participants = [], imageCoun
   const normalizedScope = normalizeCaptureScope(captureScope);
   const sessionLabel =
     normalizedScope === 'QUALIFYING'
-      ? 'CLASSIFICAÇÃO (QUALIFYING — GRID DE LARGADA, SEM VOLTA MAIS RÁPIDA DE CORRIDA)'
-      : 'CORRIDA PRINCIPAL (RESULTADO FINAL, STATUS DE CHEGADA E VOLTA MAIS RÁPIDA)';
+      ? 'QUALIFYING (grid de largada 1..20; fastest_lap sempre false)'
+      : 'RACE (resultado final 1..20, status FINISHED/DNF/DSQ/DNS e fastest_lap)';
 
-  const rosterLines = DRIVERS_2025.map((d) => {
-    const team = TEAMS_BY_ID[d.teamId];
-    const surname = d.name.split(' ').slice(-1)[0];
-    return `- driver_id: "${d.id}" | nome: "${d.name}" | sobrenome: "${surname}" | código: "${d.code}" | número: #${d.carNumber} | equipe: "${team?.name || d.teamId}"`;
+  const rosterCompact = DRIVERS_2025.map((d) => {
+    const team = TEAMS_BY_ID[d.teamId]?.name || d.teamId;
+    return `${d.id} | ${d.name} (${d.code} #${d.carNumber}, ${team})`;
   }).join('\n');
 
-  const participantsBlock = participants.length > 0
-    ? `\nPARTICIPANTES HUMANOS VINCULADOS NESTE CAMPEONATO (caso apareça gamertag/ID online do jogador na linha do piloto):\n` +
-      participants.map((p) => {
-        const driver = DRIVERS_2025.find((d) => d.id === p.driverId);
-        const team = driver ? TEAMS_BY_ID[driver.teamId] : null;
-        return `- Jogador "${p.name}" controla driver_id: "${p.driverId}" (${driver?.name || p.driverId} — ${team?.name || ''})`;
-      }).join('\n')
+  const participantsCompact = participants.length > 0
+    ? '\nGAMERTAGS HUMANAS -> driver_id:\n' +
+      participants.map((p) => `"${p.name}" -> ${p.driverId}`).join('\n')
     : '';
 
-  const roundContext = roundInfo
-    ? `Etapa selecionada: Etapa ${roundInfo.roundNumber} — ${roundInfo.grandPrix || roundInfo.circuitName || ''}.`
+  const roundTag = roundInfo
+    ? `Etapa ${roundInfo.roundNumber}: ${roundInfo.grandPrix || roundInfo.circuitName || ''}.`
     : '';
 
   return [
-    'Você é um extrator especialista de telas de resultados do jogo oficial F1 25 (EA Sports / Codemasters).',
-    `Sessão informada pelo usuário: ${sessionLabel}.`,
-    roundContext,
-    `Quantidade de imagens enviadas: ${imageCount} (quando forem 2 imagens, normalmente representam metade superior e metade inferior da mesma tabela, podendo ter pilotos repetidos na transição).`,
-    '',
-    'CATÁLOGO OFICIAL DOS 20 PILOTOS DA TEMPORADA 2025 (use EXCLUSIVAMENTE estes valores em driver_id quando identificar o piloto):',
-    rosterLines,
-    participantsBlock,
-    '',
-    'INSTRUÇÕES OBRIGATÓRIAS DE EXTRAÇÃO:',
-    '1. Extraia todas as linhas da tabela de classificação/corrida visíveis em cada imagem separadamente no array `images` (`image_index`: 1 para a primeira imagem, 2 para a segunda).',
-    '2. Mapeie reflexos de TV, foto inclinada, nomes abreviados (ex.: "L. HAMILTON", "BORTOLETO", "COLAPINTO"), códigos de 3 letras (ex.: "HAM", "BOR", "COL") ou gamertags humanas conhecidas diretamente para o `driver_id` exato da lista acima.',
-    '3. Se aparecer uma gamertag desconhecida, observe a equipe/cor/logo na linha e verifique qual piloto daquela equipe já apareceu na tabela para deduzir a outra vaga com `confidence` moderada (ex.: 0.78) e explique em `notes`. Se continuar ambíguo ou ilegível, envie `driver_id: ""` (vazio), preserve o texto visto em `raw_driver_text`, preencha `team_hint` e descreva a dúvida em `notes`.',
-    '4. Em `status`, use apenas:',
-    '   - "FINISHED": concluiu normalmente (tempo total, diferença "+1.234", "+1 Lap" / "+1 Volta", ou tempo de qualifying).',
-    '   - "DNF": abandonou ("DNF", "RET", "Não terminou", "NC").',
-    '   - "DSQ": desclassificado ("DSQ", "DQ", "Desclassificado").',
-    '   - "DNS": não largou ("DNS", "Não largou").',
-    '5. Em `fastest_lap`: marque `true` SOMENTE na linha que exibir o ícone roxo de cronômetro / destaque roxo de volta mais rápida da CORRIDA. Em sessão de QUALIFYING, `fastest_lap` deve ser sempre `false`.',
-    '6. Se a tela de CORRIDA mostrar claramente uma coluna de posição de largada ("GRID"), preencha `qualifying_position` (1..20); caso contrário envie `0` ou omita o campo.',
-    '7. Preencha `confidence` entre 0.0 e 1.0 (use < 0.75 quando houver reflexo forte, desfoque ou dedução indireta de gamertag).',
-    '8. Se a imagem não for uma tabela de resultados legível, marque `is_readable: false` e explique em `image_notes`.'
+    `Extraia a tabela de resultados do jogo F1 25 em JSON. Sessão: ${sessionLabel}. ${roundTag} Fotos: ${imageCount}.`,
+    'PILOTOS 2025 (driver_id | Nome (Código #Número, Equipe)):',
+    rosterCompact,
+    participantsCompact,
+    'REGRAS:',
+    '- Retorne em `images` cada foto separada (`image_index`: 1 ou 2).',
+    '- Associe sobrenomes, abreviações ou gamertags ao `driver_id` exato acima. Se houver gamertag desconhecida, deduza pela equipe caso o companheiro já apareça na tabela (confidence ~0.78); se ambíguo/ilegível, use `driver_id: ""`, copie o texto em `raw_driver_text` e indique `team_hint`/`notes`.',
+    '- `status`: "FINISHED" (tempo/+volta), "DNF" (DNF/RET/NC), "DSQ" (DSQ/DQ) ou "DNS".',
+    '- `fastest_lap`: true apenas na linha com ícone/destaque roxo de melhor volta em RACE (sempre false em QUALIFYING).',
+    '- `qualifying_position`: preencha 1..20 somente se houver coluna GRID visível em RACE; senão 0.',
+    '- Se ilegível, `is_readable: false` e motivo curto em `image_notes`.'
   ].filter(Boolean).join('\n');
 }
 
 function extractStructuredGeminiResponse(responseJson, model) {
   const blockReason = responseJson?.promptFeedback?.blockReason;
   if (blockReason) {
-    console.error('[GeminiVision] Prompt bloqueado pelo filtro do Gemini', { model, blockReason });
     throw new AppError(
       'VISION_UNREADABLE',
       `A imagem foi bloqueada pelo filtro da API Gemini (${blockReason}).`,
       422,
-      { upstreamStatus: 200, model, upstreamMessage: `promptFeedback.blockReason=${blockReason}` }
+      { upstreamStatus: 200, model, upstreamMessage: `blockReason=${blockReason}` }
     );
   }
 
   const candidate = responseJson?.candidates?.[0];
   const finishReason = candidate?.finishReason || 'UNKNOWN';
   const rawParts = Array.isArray(candidate?.content?.parts) ? candidate.content.parts : [];
-
-  // Ignora blocos internos de raciocínio (p.thought === true) em modelos Gemini 2.5 / 3.x
   const outputParts = rawParts.filter((p) => p && p.thought !== true && typeof p.text === 'string');
   const joinedText = (outputParts.length > 0 ? outputParts : rawParts)
     .map((p) => p?.text || '')
@@ -252,23 +232,17 @@ function extractStructuredGeminiResponse(responseJson, model) {
     .trim();
 
   if (!cleaned) {
-    console.error('[GeminiVision] Candidato vazio retornado pelo Gemini', {
-      model,
-      finishReason,
-      candidatesCount: responseJson?.candidates?.length || 0
-    });
     throw new AppError(
       'VISION_UNREADABLE',
-      'A IA retornou uma resposta vazia para as imagens enviadas.',
+      'A IA retornou resposta vazia para as imagens enviadas.',
       422,
-      { upstreamStatus: 200, model, upstreamMessage: `Resposta vazia (finishReason=${finishReason})` }
+      { upstreamStatus: 200, model, upstreamMessage: `resposta vazia (finishReason=${finishReason})` }
     );
   }
 
   try {
     return JSON.parse(cleaned);
   } catch {
-    // Tenta isolar o objeto JSON principal caso haja texto residual ao redor
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
     if (firstBrace >= 0 && lastBrace > firstBrace) {
@@ -276,21 +250,15 @@ function extractStructuredGeminiResponse(responseJson, model) {
         return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
       } catch {}
     }
-
-    const snippet = cleaned.replace(/\s+/g, ' ').slice(0, 220);
-    console.error('[GeminiVision] Falha ao fazer parse do JSON retornado pelo Gemini', {
-      model,
-      finishReason,
-      snippet
-    });
+    const snippet = cleaned.replace(/\s+/g, ' ').slice(0, 160);
     throw new AppError(
       'VISION_UPSTREAM_ERROR',
-      'Não foi possível interpretar o JSON estruturado retornado pela IA. Tente novamente.',
+      'Não foi possível interpretar o JSON estruturado retornado pela IA.',
       502,
       {
         upstreamStatus: 200,
         model,
-        upstreamMessage: `Falha de parse JSON (finishReason=${finishReason}): ${snippet}`
+        upstreamMessage: `parse JSON falhou (${finishReason}): ${snippet}`
       }
     );
   }
@@ -302,7 +270,9 @@ export async function processResultImagesWithGemini({
   roundInfo = null,
   participants = [],
   priorQualifying = {},
-  images = []
+  images = [],
+  perAttemptTimeoutMs = PER_ATTEMPT_TIMEOUT_MS,
+  totalBudgetMs = TOTAL_BUDGET_MS
 }) {
   const apiKey = sanitizeApiKey(env?.GEMINI_API_KEY);
   if (!apiKey) {
@@ -316,7 +286,6 @@ export async function processResultImagesWithGemini({
   const configuredModel = normalizeModelId(env?.GEMINI_MODEL) || DEFAULT_GEMINI_MODEL;
   const normalizedScope = normalizeCaptureScope(captureScope);
 
-  // Sanitiza Base64 garantindo string pura sem prefixos data: nem quebras de linha
   for (let i = 0; i < images.length; i += 1) {
     const img = images[i];
     if (img && typeof img === 'object') {
@@ -359,175 +328,207 @@ export async function processResultImagesWithGemini({
     });
   });
 
-  let geminiPayload = {
-    contents: [
-      {
-        role: 'user',
-        parts
-      }
-    ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: 'application/json',
-      responseSchema: VISION_RESPONSE_SCHEMA
-    }
-  };
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
-
   const candidateModels = [configuredModel];
   for (const fb of FALLBACK_FLASH_MODELS) {
-    if (!candidateModels.includes(fb)) candidateModels.push(fb);
+    if (fb !== 'gemini-flash-latest' && !candidateModels.includes(fb)) {
+      candidateModels.push(fb);
+    }
   }
 
+  const startedAt = Date.now();
   const attemptedModels = [];
+  const attemptDiagnostics = [];
   let dynamicDiscoveryDone = false;
-  let responseJson = null;
+  let structured = null;
   let usedModel = configuredModel;
-  let lastNotFoundDetail = '';
+  let lastHttpStatus = null;
 
   try {
-    const requestBodyStr = JSON.stringify(geminiPayload);
-
     for (let idx = 0; idx < candidateModels.length; idx += 1) {
+      const elapsed = Date.now() - startedAt;
+      const remainingBudget = totalBudgetMs - elapsed;
+      if (remainingBudget < 2500) {
+        attemptDiagnostics.push(`orçamento total (${Math.round(totalBudgetMs / 1000)}s) esgotado`);
+        break;
+      }
+
       const currentModel = candidateModels[idx];
       attemptedModels.push(currentModel);
       usedModel = currentModel;
 
-      const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(currentModel)}:generateContent`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: requestBodyStr
-      });
+      const attemptLimitMs = Math.min(perAttemptTimeoutMs, remainingBudget);
+      const attemptController = new AbortController();
+      const attemptTimer = setTimeout(() => attemptController.abort(), attemptLimitMs);
 
-      if (response.ok) {
-        responseJson = await response.json();
-        break;
-      }
+      const attemptPayload = {
+        contents: [
+          {
+            role: 'user',
+            parts
+          }
+        ],
+        generationConfig: buildGenerationConfigForModel(currentModel)
+      };
 
-      const rawErrorText = await response.text();
-      const upstreamMessage = summarizeUpstreamErrorBody(rawErrorText);
+      try {
+        const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(currentModel)}:generateContent`;
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          signal: attemptController.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify(attemptPayload)
+        });
 
-      // Log explícito no Cloudflare Workers Logs (NUNCA inclui apiKey)
-      console.error('[GeminiVision] Erro HTTP na chamada generateContent', {
-        model: currentModel,
-        upstreamStatus: response.status,
-        upstreamMessage
-      });
+        lastHttpStatus = response.status;
 
-      const isModelNotFound =
-        response.status === 404 ||
-        (response.status === 400 && /not found|not supported for generateContent|model.*does not exist/i.test(upstreamMessage));
+        if (response.ok) {
+          const responseJson = await response.json();
+          try {
+            structured = extractStructuredGeminiResponse(responseJson, currentModel);
+            break;
+          } catch (parseErr) {
+            const parseReason = parseErr?.upstreamMessage || parseErr?.message || 'falha parse JSON';
+            console.error('[GeminiVision] Falha ao extrair JSON estruturado do modelo', {
+              model: currentModel,
+              reason: parseReason
+            });
+            attemptDiagnostics.push(`${currentModel}: ${parseReason}`);
+            // Se a imagem foi bloqueada ou resposta vazia explícita de leitura, não precisa repetir se não houver outro modelo
+            if (parseErr instanceof AppError && parseErr.code === 'VISION_UNREADABLE' && idx === candidateModels.length - 1) {
+              throw new AppError(parseErr.code, parseErr.message, parseErr.status, {
+                upstreamStatus: 200,
+                model: currentModel,
+                upstreamMessage: attemptDiagnostics.join(' | '),
+                attemptedModels
+              });
+            }
+            continue;
+          }
+        }
 
-      if (isModelNotFound) {
-        lastNotFoundDetail = upstreamMessage;
-        if (!dynamicDiscoveryDone) {
+        const rawErrorText = await response.text();
+        const shortUpstreamMsg = summarizeUpstreamErrorBody(rawErrorText);
+
+        console.error('[GeminiVision] Erro HTTP na tentativa generateContent', {
+          model: currentModel,
+          upstreamStatus: response.status,
+          thinkingDisabled: isGemini25Family(currentModel),
+          upstreamMessage: shortUpstreamMsg
+        });
+
+        attemptDiagnostics.push(`${currentModel}: HTTP ${response.status} ${shortUpstreamMsg}`);
+
+        // Erros de autenticação/chave inválida são fatais para todos os modelos — interrompe imediatamente
+        if (response.status === 401 || response.status === 403) {
+          throw new AppError(
+            'VISION_AUTH_ERROR',
+            'A API Gemini recusou a chave ou permissão do projeto (verifique GEMINI_API_KEY e restrições da chave).',
+            502,
+            {
+              upstreamStatus: response.status,
+              model: currentModel,
+              upstreamMessage: attemptDiagnostics.join(' | '),
+              attemptedModels
+            }
+          );
+        }
+
+        const isModelNotFound =
+          response.status === 404 ||
+          (response.status === 400 && /not found|not supported for generateContent|model.*does not exist/i.test(shortUpstreamMsg));
+
+        if (isModelNotFound && !dynamicDiscoveryDone) {
           dynamicDiscoveryDone = true;
-          const discovered = await discoverActiveFlashModels(apiKey, controller.signal);
-          for (const dm of discovered) {
-            if (!candidateModels.includes(dm)) {
-              candidateModels.push(dm);
+          const leftForDiscovery = Math.min(5000, totalBudgetMs - (Date.now() - startedAt));
+          if (leftForDiscovery > 1500) {
+            const discovered = await discoverActiveFlashModels(apiKey, leftForDiscovery);
+            for (const dm of discovered) {
+              if (!candidateModels.includes(dm)) {
+                candidateModels.push(dm);
+              }
             }
           }
         }
+
+        // Continua automaticamente para o próximo fallback (404, 429 por modelo, 500/503 ou 400 específico do modelo)
         continue;
+      } catch (attemptErr) {
+        if (attemptErr instanceof AppError) {
+          throw attemptErr;
+        }
+        if (attemptErr?.name === 'AbortError') {
+          const secs = Math.round(attemptLimitMs / 1000);
+          console.error('[GeminiVision] Timeout individual no modelo, avançando para fallback', {
+            model: currentModel,
+            timeoutSeconds: secs
+          });
+          lastHttpStatus = 504;
+          attemptDiagnostics.push(`${currentModel}: timeout ${secs}s`);
+          continue;
+        }
+        const netMsg = attemptErr?.message || 'falha fetch';
+        console.error('[GeminiVision] Erro de rede na tentativa', {
+          model: currentModel,
+          error: netMsg
+        });
+        attemptDiagnostics.push(`${currentModel}: rede (${netMsg})`);
+        continue;
+      } finally {
+        clearTimeout(attemptTimer);
       }
+    }
 
-      const errorDetails = {
-        upstreamStatus: response.status,
-        model: currentModel,
-        upstreamMessage,
-        attemptedModels
-      };
+    if (!structured) {
+      const combinedReasons = attemptDiagnostics.join(' | ') || 'Nenhuma tentativa obteve resposta válida.';
+      const allTimedOut = attemptDiagnostics.length > 0 && attemptDiagnostics.every((d) => d.includes('timeout'));
+      const anyRateLimited = lastHttpStatus === 429;
 
-      if (response.status === 429) {
+      if (anyRateLimited) {
         throw new AppError(
           'VISION_RATE_LIMIT',
-          'Limite temporário de requisições/quota da API Gemini atingido. Aguarde alguns segundos e tente novamente.',
+          'Limite temporário de requisições da API Gemini atingido nos modelos consultados. Aguarde alguns segundos e tente novamente.',
           429,
-          errorDetails
+          {
+            upstreamStatus: 429,
+            model: usedModel,
+            upstreamMessage: combinedReasons,
+            attemptedModels
+          }
         );
       }
 
-      if (response.status === 401 || response.status === 403) {
+      if (allTimedOut) {
         throw new AppError(
-          'VISION_AUTH_ERROR',
-          'A API Gemini recusou a chave ou permissão do projeto (verifique GEMINI_API_KEY e restrições da chave).',
-          502,
-          errorDetails
-        );
-      }
-
-      if (response.status === 400) {
-        throw new AppError(
-          'VISION_UNREADABLE',
-          'A API Gemini rejeitou o formato da requisição ou da imagem enviada.',
-          400,
-          errorDetails
+          'VISION_UPSTREAM_ERROR',
+          'Os modelos Gemini excederam o tempo limite de resposta. Tente enviar 1 foto por vez ou recortar apenas a tabela.',
+          504,
+          {
+            upstreamStatus: 504,
+            model: usedModel,
+            upstreamMessage: combinedReasons,
+            attemptedModels
+          }
         );
       }
 
       throw new AppError(
-        'VISION_UPSTREAM_ERROR',
-        `O serviço Gemini Vision retornou erro HTTP ${response.status}. Tente novamente em instantes.`,
-        502,
-        errorDetails
-      );
-    }
-
-    if (!responseJson) {
-      throw new AppError(
-        'VISION_UPSTREAM_ERROR',
-        `Nenhum modelo Gemini Flash compatível foi encontrado para esta chave (tentados: ${attemptedModels.join(', ')}).`,
-        502,
+        lastHttpStatus === 400 ? 'VISION_UNREADABLE' : 'VISION_UPSTREAM_ERROR',
+        lastHttpStatus === 400
+          ? 'A API Gemini rejeitou o formato da requisição ou da imagem enviada.'
+          : 'Não foi possível concluir a leitura nos modelos Gemini disponíveis. Confira o detalhe técnico abaixo.',
+        lastHttpStatus === 400 ? 400 : 502,
         {
-          upstreamStatus: 404,
+          upstreamStatus: lastHttpStatus || 502,
           model: usedModel,
-          upstreamMessage: lastNotFoundDetail || 'Todos os modelos Flash retornaram 404 Not Found.',
+          upstreamMessage: combinedReasons,
           attemptedModels
         }
       );
     }
-  } catch (err) {
-    if (err instanceof AppError) throw err;
-    console.error('[GeminiVision] Exceção de transporte/timeout ao chamar Gemini', {
-      model: usedModel,
-      errorName: err?.name,
-      errorMessage: err?.message || String(err)
-    });
-    if (err?.name === 'AbortError') {
-      throw new AppError(
-        'VISION_UPSTREAM_ERROR',
-        'A leitura das imagens excedeu o tempo limite (40s). Tente fotos mais recortadas na tabela.',
-        504,
-        {
-          upstreamStatus: 504,
-          model: usedModel,
-          upstreamMessage: 'Timeout após 40s aguardando generateContent.',
-          attemptedModels
-        }
-      );
-    }
-    throw new AppError(
-      'VISION_UPSTREAM_ERROR',
-      'Falha de rede ao consultar o endpoint da API Gemini.',
-      502,
-      {
-        upstreamStatus: null,
-        model: usedModel,
-        upstreamMessage: err?.message || 'Erro de conexão fetch()',
-        attemptedModels
-      }
-    );
   } finally {
-    clearTimeout(timeout);
-    geminiPayload = null;
     for (const part of parts) {
       if (part.inlineData) {
         part.inlineData.data = '';
@@ -540,9 +541,7 @@ export async function processResultImagesWithGemini({
     }
   }
 
-  const structured = extractStructuredGeminiResponse(responseJson, usedModel);
   const extractedImages = Array.isArray(structured?.images) ? structured.images : [];
-
   const priorQualMap = new Map(
     Object.entries(priorQualifying || {}).map(([driverId, qPos]) => [driverId, Number(qPos)])
   );
@@ -575,7 +574,11 @@ export async function processResultImagesWithGemini({
       {
         upstreamStatus: 200,
         model: usedModel,
-        upstreamMessage: imgNotes || 'entries=[] nas imagens processadas'
+        upstreamMessage: [
+          ...attemptDiagnostics,
+          `${usedModel}: entries=[] ${imgNotes}`.trim()
+        ].join(' | '),
+        attemptedModels
       }
     );
   }

@@ -948,7 +948,7 @@ function renderSubmitView() {
         ${isCompressing ? `
           <div class="upload-preview-frame" style="flex-direction:column;gap:8px;padding:14px;text-align:center">
             <span class="vision-spinner"></span>
-            <span style="font-size:0.8rem;color:var(--text-secondary)">Otimizando imagem via canvas (máx. 1600px)...</span>
+            <span style="font-size:0.8rem;color:var(--text-secondary)">Otimizando imagem via canvas (máx. 1280px)...</span>
           </div>
         ` : photo ? `
           <div class="upload-preview-frame">
@@ -1195,7 +1195,7 @@ function renderSubmitView() {
 
       <div style="margin-top:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <span style="font-size:0.77rem;color:var(--text-muted)">
-          Compressão automática JPEG (~1600px) no aparelho · Descarte imediato no servidor (sem salvar fotos).
+          Compressão automática JPEG (~1280px) no aparelho · Descarte imediato no servidor (sem salvar fotos).
         </span>
         <button
           id="analyzeVisionBtn"
@@ -1592,8 +1592,8 @@ async function handleVisionFileSelected(slotIdx, file) {
 
   try {
     const compressed = await compressImageForVision(file, {
-      maxDimension: 1600,
-      quality: 0.82
+      maxDimension: 1280,
+      quality: 0.78
     });
     uiState.visionPhotos[slotIdx] = compressed;
   } catch (err) {

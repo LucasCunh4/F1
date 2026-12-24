@@ -138,9 +138,9 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
   }
 
   const participants = Array.isArray(options.participants) ? options.participants : [];
-  const priorQualifyingByDriver = options.priorQualifyingByDriver instanceof Map
-    ? options.priorQualifyingByDriver
-    : new Map();
+  const participantsByDriver = new Map(
+    participants.map((p) => [p?.driverId || p?.driver_id, p])
+  );
   const driversById = new Map(drivers.map((d) => [d.id, d]));
 
   const byDriverId = new Map();
@@ -178,6 +178,10 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
       const rawStatus = String(rawRow.status || 'FINISHED').toUpperCase();
       const status = RACE_STATUSES.includes(rawStatus) ? rawStatus : 'FINISHED';
       const fastestLap = status === 'DSQ' ? false : Boolean(rawRow.fastest_lap ?? rawRow.fastestLap);
+      const isHumanCandidate = Boolean(candidateId && participantsByDriver.has(candidateId));
+      const bestLapTime = isHumanCandidate
+        ? normalizeFastestLapTime(rawRow.best_lap_time ?? rawRow.bestLapTime)
+        : null;
       const confidence = typeof rawRow.confidence === 'number'
         ? Math.max(0, Math.min(1, Number(rawRow.confidence)))
         : 1;
@@ -246,6 +250,9 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
             }
           }
           existingDriver.fastestLap = existingDriver.fastestLap || fastestLap;
+          if (!existingDriver.bestLapTime && bestLapTime) {
+            existingDriver.bestLapTime = bestLapTime;
+          }
           existingDriver.confidence = Math.max(existingDriver.confidence, confidence);
           if (!existingDriver.qualifyingPosition && qualifyingPosition) {
             existingDriver.qualifyingPosition = qualifyingPosition;
@@ -307,6 +314,7 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
         qualifyingPosition,
         status,
         fastestLap,
+        bestLapTime,
         confidence,
         notes,
         deduplicatedFromImages: [sourceImage]
@@ -318,10 +326,6 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
   });
 
   const mergedRows = Array.from(byDriverId.values()).sort((a, b) => a.position - b.position);
-
-  const participantsByDriver = new Map(
-    participants.map((p) => [p?.driverId || p?.driver_id, p])
-  );
   const isSingleImage = imagePayloads.length === 1;
 
   const getLabelForDriver = (driverId) => {
@@ -432,12 +436,14 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
         ...(warningsByDriver.get(matched.driverId) || [])
       ];
       const uniqueRowWarnings = Array.from(new Set(rowWarnings));
+      const isHuman = participantsByDriver.has(matched.driverId);
       conferenceGrid.push({
         position: pos,
         driverId: matched.driverId,
         qualifyingPosition: null,
         status: matched.status,
         fastestLap: matched.status === 'DSQ' ? false : matched.fastestLap,
+        bestLapTime: isHuman ? (matched.bestLapTime || null) : null,
         aiExtracted: true,
         autoFilled: false,
         confidence: matched.confidence,
@@ -460,6 +466,7 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
           qualifyingPosition: null,
           status: 'FINISHED',
           fastestLap: false,
+          bestLapTime: null,
           aiExtracted: false,
           autoFilled: true,
           confidence: 1,
@@ -482,6 +489,7 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
           qualifyingPosition: null,
           status: unid?.status || 'FINISHED',
           fastestLap: unid?.status === 'DSQ' ? false : Boolean(unid?.fastestLap),
+          bestLapTime: null,
           aiExtracted: false,
           autoFilled: Boolean(isSingleImage && !unid && pos > maxExtractedPosition),
           confidence: unid?.confidence ?? 0,
@@ -540,7 +548,19 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
     }
   }
 
-  const resolvedFastestLapTime = normalizeFastestLapTime(options.detectedFastestLapTime);
+  let resolvedFastestLapTime = normalizeFastestLapTime(options.detectedFastestLapTime);
+
+  // Sincroniza tempo da volta mais rápida oficial com o bestLapTime se o autor for humano
+  if (resolvedFastestLapDriverId && participantsByDriver.has(resolvedFastestLapDriverId)) {
+    const flHumanRow = conferenceGrid.find((r) => r.driverId === resolvedFastestLapDriverId);
+    if (flHumanRow) {
+      if (resolvedFastestLapTime && !flHumanRow.bestLapTime) {
+        flHumanRow.bestLapTime = resolvedFastestLapTime;
+      } else if (!resolvedFastestLapTime && flHumanRow.bestLapTime) {
+        resolvedFastestLapTime = flHumanRow.bestLapTime;
+      }
+    }
+  }
 
   if (options.checkFastestLapWarnings === true) {
     if (!resolvedFastestLapDriverId) {
@@ -555,6 +575,19 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
         severity: 'warning',
         driverId: resolvedFastestLapDriverId,
         message: 'Tempo da volta mais rápida não identificado nas imagens — preencha manualmente abaixo.'
+      });
+    }
+
+    // Aviso discreto se algum jogador humano visível na captura ficou com melhor volta ilegível
+    const missingHumanBestLaps = conferenceGrid
+      .filter((r) => r.aiExtracted && participantsByDriver.has(r.driverId) && !r.bestLapTime && r.status !== 'DNS')
+      .map((r) => getLabelForDriver(r.driverId));
+
+    if (missingHumanBestLaps.length > 0) {
+      warnings.push({
+        type: 'HUMAN_BEST_LAP_MISSING',
+        severity: 'info',
+        message: `Melhor volta pessoal não lida para: ${missingHumanBestLaps.join(', ')}. Você pode preencher na grade abaixo.`
       });
     }
   }

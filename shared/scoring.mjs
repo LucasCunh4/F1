@@ -81,6 +81,8 @@ export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG
   const fastestLapTime = recordedFastestLap
     ? normalizeFastestLapTime(entry.fastestLapTime ?? entry.fastest_lap_time)
     : null;
+  const rawBestLapTime = normalizeFastestLapTime(entry.bestLapTime ?? entry.best_lap_time);
+  const bestLapTime = rawBestLapTime || fastestLapTime || null;
 
   const pointsTable = config?.racePoints || RACE_POINTS_TABLE;
   const maxFlPos = config?.fastestLapMaxPosition ?? FASTEST_LAP_MAX_POSITION;
@@ -103,6 +105,7 @@ export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG
     basePoints,
     fastestLap: recordedFastestLap,
     fastestLapTime,
+    bestLapTime,
     fastestLapPoints,
     totalPoints: basePoints + fastestLapPoints
   };
@@ -551,6 +554,7 @@ export function computeParticipantStatistics({
       basePoints: computed.basePoints,
       fastestLap: computed.fastestLap,
       fastestLapTime: computed.fastestLapTime,
+      bestLapTime: computed.bestLapTime || computed.fastestLapTime || null,
       fastestLapPoints: computed.fastestLapPoints,
       totalPoints: computed.totalPoints,
       cumulativePoints,
@@ -568,12 +572,27 @@ export function computeParticipantStatistics({
       shortName: item.shortName,
       grandPrix: item.grandPrix,
       flag: item.flag,
-      fastestLapTime: item.fastestLapTime || null
+      fastestLapTime: item.fastestLapTime || item.bestLapTime || null
+    }));
+
+  const buildPersonalBestLapRecords = (list) => list
+    .filter((item) => Boolean(item.bestLapTime) && item.status !== 'DNS')
+    .map((item) => ({
+      roundId: item.roundId,
+      roundNumber: item.roundNumber,
+      raceDate: item.raceDate,
+      circuitId: item.circuitId,
+      shortName: item.shortName,
+      grandPrix: item.grandPrix,
+      flag: item.flag,
+      bestLapTime: item.bestLapTime,
+      isRaceFastestLap: Boolean(item.fastestLap && item.status !== 'DSQ')
     }));
 
   const overall = {
     ...summarizeEntries(chronologicalHistory),
-    fastestLapRecords: buildFastestLapRecords(chronologicalHistory)
+    fastestLapRecords: buildFastestLapRecords(chronologicalHistory),
+    personalBestLapRecords: buildPersonalBestLapRecords(chronologicalHistory)
   };
 
   // Estatísticas agrupadas por circuito disputado ou cadastrado
@@ -597,7 +616,8 @@ export function computeParticipantStatistics({
       flag: circuit?.flag || list[0]?.flag || '🏁',
       stats: {
         ...summarizeEntries(list),
-        fastestLapRecords: buildFastestLapRecords(list)
+        fastestLapRecords: buildFastestLapRecords(list),
+        personalBestLapRecords: buildPersonalBestLapRecords(list)
       },
       history: list
     });
@@ -616,7 +636,8 @@ export function computeParticipantStatistics({
       flag: circuit?.flag || '🏁',
       stats: {
         ...summarizeEntries(filteredEntries),
-        fastestLapRecords: buildFastestLapRecords(filteredEntries)
+        fastestLapRecords: buildFastestLapRecords(filteredEntries),
+        personalBestLapRecords: buildPersonalBestLapRecords(filteredEntries)
       },
       history: filteredEntries
     };
@@ -632,6 +653,7 @@ export function computeParticipantStatistics({
     driver,
     overall,
     fastestLapRecords: overall.fastestLapRecords,
+    personalBestLapRecords: overall.personalBestLapRecords,
     chronologicalHistory,
     evolutionSeries: chronologicalHistory.map((item) => ({
       roundNumber: item.roundNumber,

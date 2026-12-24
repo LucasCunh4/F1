@@ -1911,7 +1911,11 @@ button:disabled {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
-  border-left: 3px solid var(--teal-fl);
+  border-left: 3px solid var(--line-strong);
+}
+
+.fl-record-row.is-race-fl {
+  border-left-color: #a855f7;
 }
 
 .fl-record-track {
@@ -1930,20 +1934,60 @@ button:disabled {
 
 .fl-time-pill {
   flex-shrink: 0;
-  padding: 3px 8px;
+  padding: 3px 9px;
   border-radius: 5px;
-  background: var(--teal-fl-soft);
-  border: 1px solid rgba(0, 210, 190, 0.34);
-  color: var(--teal-fl);
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.fl-time-pill.purple {
+  background: rgba(168, 85, 247, 0.16);
+  border: 1px solid rgba(192, 132, 252, 0.45);
+  color: #c084fc;
   font-weight: 800;
 }
 
-.fl-time-pill.empty {
+.fl-time-pill.standard {
   background: var(--surface-3);
-  border-color: var(--line-subtle);
-  color: var(--text-muted);
+  border: 1px solid var(--line-strong);
+  color: var(--text-primary);
+}
+
+.lap-time-purple {
+  color: #c084fc !important;
+  font-weight: 800;
+}
+
+.lap-time-default {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.human-best-lap-strip {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px dashed var(--line-subtle);
+}
+
+.human-best-lap-label {
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.human-best-lap-strip.is-race-fl .human-best-lap-label {
+  color: #c084fc;
+}
+
+.human-best-lap-input {
+  width: 128px;
+  text-align: right;
 }
 
 .manual-row-controls {

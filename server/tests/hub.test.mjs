@@ -154,7 +154,15 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
     finishPosition: index + 1,
     status: index === 19 ? 'DNF' : 'FINISHED',
     fastestLap: driverId === 'gabriel-bortoleto',
-    fastestLapTime: driverId === 'gabriel-bortoleto' ? '1:07.845' : null
+    fastestLapTime: driverId === 'gabriel-bortoleto' ? '1:07.845' : null,
+    bestLapTime:
+      driverId === 'gabriel-bortoleto'
+        ? '1:07.845'
+        : driverId === 'lewis-hamilton'
+          ? '1:08.500'
+          : driverId === 'oscar-piastri'
+            ? '1:09.000'
+            : null
   }));
 
   hub.executeCommand({
@@ -201,6 +209,14 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   const lucasProfile = snap.participantProfiles.find((p) => p.driver.id === 'gabriel-bortoleto');
   assert.equal(lucasProfile.overall.fastestLaps, 1);
   assert.equal(lucasProfile.overall.fastestLapRecords[0].fastestLapTime, '1:07.845');
+  assert.equal(lucasProfile.overall.personalBestLapRecords[0].bestLapTime, '1:07.845');
+  assert.equal(lucasProfile.overall.personalBestLapRecords[0].isRaceFastestLap, true);
+  const matheusProfile = snap.participantProfiles.find((p) => p.driver.id === 'lewis-hamilton');
+  assert.equal(matheusProfile.overall.fastestLaps, 0);
+  assert.equal(matheusProfile.overall.personalBestLapRecords[0].bestLapTime, '1:08.500');
+  assert.equal(matheusProfile.overall.personalBestLapRecords[0].isRaceFastestLap, false);
+  const botPosition = snap.rounds[0].result.positions.find((p) => p.driverId === 'oscar-piastri');
+  assert.equal(botPosition.bestLapTime, null);
 
   // Campeonato com Volta Mais Rápida desativada NÃO soma +1 pt, persiste tempo e ignora VR de bot nas estatísticas humanas
   const noFlHarness = createSqliteHubHarness();
@@ -228,6 +244,8 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.equal(noFlSnap.participantProfiles.length, 1);
   assert.equal(noFlSnap.participantProfiles[0].overall.fastestLaps, 0);
   assert.equal(noFlSnap.participantProfiles[0].overall.fastestLapRecords.length, 0);
+  assert.equal(noFlSnap.participantProfiles[0].overall.personalBestLapRecords[0].bestLapTime, '1:08.500');
+  assert.equal(noFlSnap.participantProfiles[0].overall.personalBestLapRecords[0].isRaceFastestLap, false);
 
   // Preparação do contrato de visão computacional (sem persistir imagens e com roundId opcional)
   const visionPrep = hub.executeCommand({
@@ -331,16 +349,16 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
                       image_index: 1,
                       is_readable: true,
                       entries: [
-                        { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, confidence: 0.96 },
-                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.95 }
+                        { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, best_lap_time: '1:06.912', confidence: 0.96 },
+                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.95 }
                       ]
                     },
                     {
                       image_index: 2,
                       is_readable: true,
                       entries: [
-                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, confidence: 0.93 },
-                        { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, confidence: 0.4, notes: 'Nome borrado' }
+                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.93 },
+                        { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, best_lap_time: '', confidence: 0.4, notes: 'Nome borrado' }
                       ]
                     }
                   ]
@@ -386,7 +404,9 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
     assert.equal(images[1].base64Data, '');
     assert.equal(out.conferenceGrid.length, 20);
     assert.equal(out.conferenceGrid[0].driverId, 'gabriel-bortoleto');
+    assert.equal(out.conferenceGrid[0].bestLapTime, '1:06.912');
     assert.equal(out.conferenceGrid[1].driverId, 'lewis-hamilton');
+    assert.equal(out.conferenceGrid[1].bestLapTime, null);
     assert.equal(out.conferenceGrid[1].deduplicated, true);
 
     // Testa diagnóstico consolidado por modelo quando todos falham

@@ -217,14 +217,16 @@ function buildDefaultManualRows(data, roundId) {
         driverId: pos.driverId,
         finishPosition: pos.finishPosition,
         status: pos.status || 'FINISHED',
-        fastestLap: pos.status === 'DSQ' ? false : Boolean(pos.fastestLap)
+        fastestLap: pos.status === 'DSQ' ? false : Boolean(pos.fastestLap),
+        bestLapTime: pos.isParticipant ? (pos.bestLapTime || (pos.fastestLap ? (pos.fastestLapTime || '') : '')) : ''
       }));
   }
   return data.drivers.map((d, idx) => ({
     driverId: d.id,
     finishPosition: idx + 1,
     status: 'FINISHED',
-    fastestLap: false
+    fastestLap: false,
+    bestLapTime: ''
   }));
 }
 
@@ -1122,9 +1124,10 @@ function renderStatsView() {
 
   if (!profile) return;
 
-  const activeScope = profile.selectedCircuit ? profile.selectedCircuit.stats : profile.overall;
-  const activeHistory = profile.selectedCircuit ? profile.selectedCircuit.history : profile.chronologicalHistory;
-  const fastestLapRecords = activeScope.fastestLapRecords || [];
+  const isCircuitFiltered = Boolean(profile.selectedCircuit);
+  const activeScope = isCircuitFiltered ? profile.selectedCircuit.stats : profile.overall;
+  const activeHistory = isCircuitFiltered ? profile.selectedCircuit.history : profile.chronologicalHistory;
+  const personalBestLapRecords = isCircuitFiltered ? (activeScope.personalBestLapRecords || []) : [];
   const teamColor = profile.driver.teamColor || '#E10600';
   const selectedIsMe = Boolean(myParticipantId && profile.participant.id === myParticipantId);
 
@@ -1228,24 +1231,26 @@ function renderStatsView() {
       </div>
     </div>
 
-    ${fastestLapRecords.length > 0 ? `
+    ${isCircuitFiltered ? `
       <div class="card">
         <div class="card-row-between" style="margin-bottom:8px">
-          <h3 class="card-subtitle">⏱ Voltas Mais Rápidas (${fastestLapRecords.length})</h3>
+          <h3 class="card-subtitle">⏱ Melhores voltas nesta pista (${personalBestLapRecords.length})</h3>
         </div>
-        <div class="fl-records-list">
-          ${fastestLapRecords.map((rec) => `
-            <div class="fl-record-row">
-              <div style="min-width:0">
-                <div class="fl-record-track">${escapeHtml(rec.flag)} ${escapeHtml(rec.shortName || rec.grandPrix)}</div>
-                <div class="fl-record-meta">Etapa ${rec.roundNumber}${rec.raceDate ? ` · ${escapeHtml(formatDateBr(rec.raceDate))}` : ''}</div>
+        ${personalBestLapRecords.length > 0 ? `
+          <div class="fl-records-list">
+            ${personalBestLapRecords.map((rec) => `
+              <div class="fl-record-row ${rec.isRaceFastestLap ? 'is-race-fl' : ''}">
+                <div style="min-width:0">
+                  <div class="fl-record-track">${escapeHtml(rec.flag)} Etapa ${rec.roundNumber}</div>
+                  <div class="fl-record-meta">${rec.raceDate ? escapeHtml(formatDateBr(rec.raceDate)) : escapeHtml(rec.shortName || rec.grandPrix)}</div>
+                </div>
+                <span class="fl-time-pill tabular ${rec.isRaceFastestLap ? 'purple' : 'standard'}">
+                  ${escapeHtml(rec.bestLapTime)}
+                </span>
               </div>
-              <span class="fl-time-pill tabular ${rec.fastestLapTime ? '' : 'empty'}">
-                ${rec.fastestLapTime ? escapeHtml(rec.fastestLapTime) : 'Sem tempo'}
-              </span>
-            </div>
-          `).join('')}
-        </div>
+            `).join('')}
+          </div>
+        ` : `<div class="inline-empty">Nenhuma melhor volta registrada nesta pista.</div>`}
       </div>
     ` : ''}
 
@@ -1259,7 +1264,7 @@ function renderStatsView() {
       </div>
       <div class="telemetry-chart-wrap">
         ${renderPerformanceEvolutionSvg(
-          profile.selectedCircuit
+          isCircuitFiltered
             ? activeHistory.map((h) => ({
                 roundNumber: h.roundNumber,
                 label: `E${h.roundNumber}`,
@@ -1285,26 +1290,30 @@ function renderStatsView() {
       <h3 class="card-subtitle" style="margin-bottom:8px">Histórico</h3>
       ${activeHistory.length > 0 ? `
         <div>
-          ${activeHistory.map((item) => `
-            <div class="history-row">
-              <div class="round-num-box" style="width:38px;height:38px">
-                <small>E</small>
-                <strong>${item.roundNumber}</strong>
-              </div>
-              <div style="min-width:0">
-                <div style="font-weight:700;font-size:0.9rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                  <span>${escapeHtml(item.flag)} ${escapeHtml(item.shortName || item.grandPrix)}</span>
-                  ${item.fastestLap ? `<span class="fl-badge">VR${item.fastestLapTime ? ` ${escapeHtml(item.fastestLapTime)}` : ''}</span>` : ''}
+          ${activeHistory.map((item) => {
+            const isRaceFl = Boolean(item.fastestLap && item.status !== 'DSQ');
+            return `
+              <div class="history-row">
+                <div class="round-num-box" style="width:38px;height:38px">
+                  <small>E</small>
+                  <strong>${item.roundNumber}</strong>
                 </div>
-                <div style="font-size:0.76rem;color:var(--text-secondary)">
-                  Chegada: ${item.status === 'FINISHED' ? `P${item.finishPosition}` : escapeHtml(item.status)}
+                <div style="min-width:0">
+                  <div style="font-weight:700;font-size:0.9rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                    <span>${escapeHtml(item.flag)} ${escapeHtml(item.shortName || item.grandPrix)}</span>
+                    ${isRaceFl ? `<span class="fl-badge">VR</span>` : ''}
+                  </div>
+                  <div style="font-size:0.76rem;color:var(--text-secondary)">
+                    Chegada: ${item.status === 'FINISHED' ? `P${item.finishPosition}` : escapeHtml(item.status)}
+                    ${isCircuitFiltered && item.bestLapTime ? ` · <span class="tabular ${isRaceFl ? 'lap-time-purple' : 'lap-time-default'}">${escapeHtml(item.bestLapTime)}</span>` : ''}
+                  </div>
+                </div>
+                <div class="tabular" style="text-align:right;font-weight:800;font-size:0.92rem">
+                  +${item.totalPoints}
                 </div>
               </div>
-              <div class="tabular" style="text-align:right;font-weight:800;font-size:0.92rem">
-                +${item.totalPoints}
-              </div>
-            </div>
-          `).join('')}
+            `;
+          }).join('')}
         </div>
       ` : `<div class="inline-empty">Nenhuma corrida disputada.</div>`}
     </div>
@@ -1499,6 +1508,7 @@ function renderSubmitView() {
             );
 
             const selectedDriver = driversMap[row.driverId];
+            const isHumanRow = Boolean(participantsByDriver[row.driverId]);
             const rowHasWarning = Boolean(row.needsReview);
             const rowNotes = Array.isArray(row.warningMessages) && row.warningMessages.length > 0
               ? row.warningMessages.join(' · ')
@@ -1538,6 +1548,24 @@ function renderSubmitView() {
                     ${previewCalc.totalPoints}
                   </div>
                 </div>
+
+                ${isHumanRow ? `
+                  <div class="human-best-lap-strip">
+                    <label class="human-best-lap-label" for="humanBestLap-${idx}">
+                      ⏱ Melhor volta${isFastestLapHolder ? ' · VR da corrida' : ''}
+                    </label>
+                    <input
+                      id="humanBestLap-${idx}"
+                      type="text"
+                      inputmode="decimal"
+                      maxlength="16"
+                      class="input-control input-sm tabular human-best-lap-input ${isFastestLapHolder ? 'lap-time-purple' : ''}"
+                      data-human-best-lap-idx="${idx}"
+                      placeholder="Ex.: 1:18.432"
+                      value="${escapeHtml(isFastestLapHolder ? uiState.fastestLapTime : (row.bestLapTime || ''))}"
+                    >
+                  </div>
+                ` : ''}
 
                 ${rowHasWarning ? `
                   <div class="manual-row-note">
@@ -2149,6 +2177,7 @@ async function runGeminiVisionAnalysis() {
       finishPosition: idx + 1,
       status: row.status || 'FINISHED',
       fastestLap: Boolean(detectedFlDriverId && row.driverId === detectedFlDriverId && row.status !== 'DSQ'),
+      bestLapTime: row.bestLapTime || '',
       aiExtracted: Boolean(row.aiExtracted),
       autoFilled: Boolean(row.autoFilled),
       confidence: typeof row.confidence === 'number' ? row.confidence : 1,
@@ -2349,11 +2378,44 @@ function wireEvents() {
       }
     } else if (target.id === 'fastestLapTimeInput') {
       uiState.fastestLapTime = target.value;
+      if (uiState.fastestLapDriverId) {
+        const flRowIdx = uiState.manualRows.findIndex((r) => r.driverId === uiState.fastestLapDriverId);
+        if (flRowIdx >= 0) {
+          const data = getActiveData();
+          const isHumanFl = Boolean((data?.participants || []).some((p) => p.driverId === uiState.fastestLapDriverId));
+          if (isHumanFl) {
+            uiState.manualRows[flRowIdx].bestLapTime = target.value;
+            const humanInput = document.getElementById(`humanBestLap-${flRowIdx}`);
+            if (humanInput && humanInput.value !== target.value) {
+              humanInput.value = target.value;
+            }
+          }
+        }
+      }
       if (target.value.trim() && uiState.fastestLapDriverId) {
         const alertBanner = document.getElementById('fastestLapAlertBanner');
         const flCard = document.getElementById('fastestLapEditorCard');
         if (alertBanner) alertBanner.classList.add('hidden');
         if (flCard) flCard.classList.remove('has-alert');
+      }
+    } else if (target.dataset.humanBestLapIdx !== undefined) {
+      const idx = Number(target.dataset.humanBestLapIdx);
+      const row = uiState.manualRows[idx];
+      if (row) {
+        row.bestLapTime = target.value;
+        if (uiState.fastestLapDriverId && row.driverId === uiState.fastestLapDriverId && row.status !== 'DSQ') {
+          uiState.fastestLapTime = target.value;
+          const flInput = document.getElementById('fastestLapTimeInput');
+          if (flInput && flInput.value !== target.value) {
+            flInput.value = target.value;
+          }
+          if (target.value.trim()) {
+            const alertBanner = document.getElementById('fastestLapAlertBanner');
+            const flCard = document.getElementById('fastestLapEditorCard');
+            if (alertBanner) alertBanner.classList.add('hidden');
+            if (flCard) flCard.classList.remove('has-alert');
+          }
+        }
       }
     }
   });
@@ -2910,9 +2972,21 @@ function wireEvents() {
     if (target.id === 'fastestLapDriverSelect') {
       const selectedDriverId = target.value || '';
       uiState.fastestLapDriverId = selectedDriverId;
+      const data = getActiveData();
+      const humanIds = new Set((data?.participants || []).map((p) => p.driverId));
       uiState.manualRows.forEach((r) => {
         r.fastestLap = Boolean(selectedDriverId && r.driverId === selectedDriverId && r.status !== 'DSQ');
       });
+      if (selectedDriverId && humanIds.has(selectedDriverId)) {
+        const selectedRow = uiState.manualRows.find((r) => r.driverId === selectedDriverId);
+        if (selectedRow) {
+          if (String(selectedRow.bestLapTime || '').trim()) {
+            uiState.fastestLapTime = String(selectedRow.bestLapTime).trim();
+          } else if (String(uiState.fastestLapTime || '').trim()) {
+            selectedRow.bestLapTime = String(uiState.fastestLapTime).trim();
+          }
+        }
+      }
       renderSubmitView();
       return;
     }
@@ -2940,7 +3014,14 @@ function wireEvents() {
       if (field === 'driverId') {
         const newDriverId = target.value;
         const otherRow = uiState.manualRows.find((r, i) => i !== idx && r.driverId === newDriverId);
-        if (otherRow) otherRow.driverId = row.driverId;
+        const prevBestLap = row.bestLapTime || '';
+        if (otherRow) {
+          otherRow.driverId = row.driverId;
+          row.bestLapTime = otherRow.bestLapTime || '';
+          otherRow.bestLapTime = prevBestLap;
+        } else {
+          row.bestLapTime = '';
+        }
         row.driverId = newDriverId;
         row.needsReview = false;
         row.warningMessages = [];
@@ -2959,6 +3040,17 @@ function wireEvents() {
         uiState.manualRows.forEach((r, i) => {
           r.fastestLap = i === idx ? checked : false;
         });
+        if (checked) {
+          const data = getActiveData();
+          const isHumanFl = Boolean((data?.participants || []).some((p) => p.driverId === row.driverId));
+          if (isHumanFl) {
+            if (String(row.bestLapTime || '').trim()) {
+              uiState.fastestLapTime = String(row.bestLapTime).trim();
+            } else if (String(uiState.fastestLapTime || '').trim()) {
+              row.bestLapTime = String(uiState.fastestLapTime).trim();
+            }
+          }
+        }
       }
       renderSubmitView();
     }
@@ -3157,16 +3249,22 @@ function wireEvents() {
 
       const flDriverId = uiState.fastestLapDriverId || '';
       const flTimeValue = uiState.fastestLapTime.trim() || null;
+      const humanDriverIds = new Set((data.participants || []).map((p) => p.driverId));
 
       const positionsPayload = uiState.manualRows.map((r, idx) => {
         const isFl = Boolean(flDriverId && r.driverId === flDriverId && r.status !== 'DSQ');
+        const isHuman = humanDriverIds.has(r.driverId);
+        const humanBestLap = isHuman
+          ? (String(r.bestLapTime || '').trim() || (isFl ? flTimeValue : null))
+          : null;
         return {
           driverId: r.driverId,
           qualifyingPosition: null,
           finishPosition: idx + 1,
           status: r.status || 'FINISHED',
           fastestLap: isFl,
-          fastestLapTime: isFl ? flTimeValue : null
+          fastestLapTime: isFl ? (flTimeValue || humanBestLap || null) : null,
+          bestLapTime: humanBestLap
         };
       });
 

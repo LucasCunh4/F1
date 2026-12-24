@@ -69,6 +69,7 @@ const VISION_RESPONSE_SCHEMA = {
                   enum: ['FINISHED', 'DNF', 'DSQ', 'DNS']
                 },
                 fastest_lap: { type: 'BOOLEAN' },
+                best_lap_time: { type: 'STRING' },
                 confidence: { type: 'NUMBER' },
                 notes: { type: 'STRING' }
               },
@@ -77,6 +78,7 @@ const VISION_RESPONSE_SCHEMA = {
                 'raw_driver_text',
                 'status',
                 'fastest_lap',
+                'best_lap_time',
                 'confidence'
               ]
             }
@@ -256,7 +258,8 @@ function buildPromptText({
     '- Retorne em `images` cada foto separada (`image_index`: 1 ou 2), incluindo SOMENTE as linhas realmente visíveis na(s) imagem(ns) (NUNCA invente pilotos fora da captura).',
     '- Respeite primeiro os nomes exatos dos JOGADORES HUMANOS acima; para os demais, associe sobrenomes ou abreviações ao `driver_id` de IA correspondente. Se aparecer gamertag desconhecida, deduza pela equipe caso o companheiro já esteja na tabela (confidence ~0.78); se ilegível/ambíguo, use `driver_id: ""`, copie o texto em `raw_driver_text` e indique `team_hint`/`notes`.',
     '- `status`: "FINISHED" (tempo/+volta), "DNF" (DNF/RET/NC), "DSQ" (DSQ/DQ) ou "DNS".',
-    '- VOLTA MAIS RÁPIDA (SEMPRE EXTRAR SE VISÍVEL): Identifique o piloto com ícone/destaque roxo ou painel de Melhor Volta / Fastest Lap e o TEMPO EXATO dessa volta (formato ex.: "1:18.432"). Marque `fastest_lap: true` na linha correspondente, preencha `fastest_lap_driver_id` com o `driver_id` e `fastest_lap_time` com o tempo exato. Se o piloto ou o tempo não estiver visível/legível, retorne "" (NUNCA invente um tempo).',
+    '- VOLTA MAIS RÁPIDA OFICIAL DA CORRIDA: Identifique o piloto com ícone/destaque roxo ou painel de Melhor Volta / Fastest Lap e o TEMPO EXATO dessa volta (formato ex.: "1:18.432"). Marque `fastest_lap: true` na linha correspondente, preencha `fastest_lap_driver_id` com o `driver_id` e `fastest_lap_time` com o tempo exato. Se não estiver visível/legível, retorne "" (NUNCA invente um tempo).',
+    '- MELHOR VOLTA PESSOAL (`best_lap_time`) EXCLUSIVA PARA JOGADORES HUMANOS: Para TODOS os JOGADORES HUMANOS visíveis nas imagens, leia o tempo na coluna "Melhor Volta" / "Best Lap" da linha dele (ex.: "1:18.432") e coloque em `best_lap_time` (ou "" se ilegível/cortado — NUNCA invente). Para TODOS os bots (pilotos de IA), retorne SEMPRE `best_lap_time: ""`.',
     '- Se ilegível, `is_readable: false` e motivo curto em `image_notes`.'
   ].filter(Boolean).join('\n');
 }

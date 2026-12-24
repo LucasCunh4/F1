@@ -108,6 +108,7 @@ export function initializeDatabase(sql, transactionSync) {
       base_points INTEGER NOT NULL DEFAULT 0,
       fastest_lap INTEGER NOT NULL DEFAULT 0 CHECK(fastest_lap IN (0, 1)),
       fastest_lap_time TEXT,
+      best_lap_time TEXT,
       fastest_lap_points INTEGER NOT NULL DEFAULT 0,
       total_points INTEGER NOT NULL DEFAULT 0,
       UNIQUE(race_result_id, driver_id),
@@ -152,6 +153,9 @@ export function initializeDatabase(sql, transactionSync) {
   const racePosCols = sql.exec("SELECT name FROM pragma_table_info('RacePositions')").toArray();
   if (!racePosCols.some((c) => c.name === 'fastest_lap_time')) {
     sql.exec('ALTER TABLE RacePositions ADD COLUMN fastest_lap_time TEXT;');
+  }
+  if (!racePosCols.some((c) => c.name === 'best_lap_time')) {
+    sql.exec('ALTER TABLE RacePositions ADD COLUMN best_lap_time TEXT;');
   }
 
   transactionSync(() => {

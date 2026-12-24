@@ -319,16 +319,29 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
 
   const mergedRows = Array.from(byDriverId.values()).sort((a, b) => a.position - b.position);
 
-  // Detecta múltiplas voltas mais rápidas
-  const fastestLapDrivers = mergedRows.filter((r) => r.fastestLap).map((r) => r.driverId);
-  if (fastestLapDrivers.length > 1) {
-    const names = fastestLapDrivers.map((id) => driversById.get(id)?.name || id).join(', ');
-    warnings.push({
-      type: 'MULTIPLE_FASTEST_LAPS',
-      severity: 'warning',
-      drivers: fastestLapDrivers,
-      message: `Mais de um piloto foi marcado com volta mais rápida (${names}). Mantenha apenas um.`
-    });
+  const participantsByDriver = new Map(
+    participants.map((p) => [p?.driverId || p?.driver_id, p])
+  );
+  const fastestLapPointEnabled = options.fastestLapPointEnabled !== false;
+
+  const getLabelForDriver = (driverId) => {
+    const human = participantsByDriver.get(driverId);
+    if (human) return `🇧🇷 ${human.photoName || human.photo_name || human.name}`;
+    return driversById.get(driverId)?.name || driverId;
+  };
+
+  // Detecta múltiplas voltas mais rápidas (apenas quando ponto extra de VR estiver ativo)
+  if (fastestLapPointEnabled) {
+    const fastestLapDrivers = mergedRows.filter((r) => r.fastestLap).map((r) => r.driverId);
+    if (fastestLapDrivers.length > 1) {
+      const names = fastestLapDrivers.map((id) => getLabelForDriver(id)).join(', ');
+      warnings.push({
+        type: 'MULTIPLE_FASTEST_LAPS',
+        severity: 'warning',
+        drivers: fastestLapDrivers,
+        message: `Mais de um piloto foi marcado com volta mais rápida (${names}). Mantenha apenas um.`
+      });
+    }
   }
 
   // Detecta posições faltantes no meio do grid (entre a menor e a maior posição reconhecida)
@@ -406,9 +419,9 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
       conferenceGrid.push({
         position: pos,
         driverId: matched.driverId,
-        qualifyingPosition: matched.qualifyingPosition ?? priorQualifyingByDriver.get(matched.driverId) ?? null,
+        qualifyingPosition: null,
         status: matched.status,
-        fastestLap: matched.fastestLap,
+        fastestLap: fastestLapPointEnabled ? matched.fastestLap : false,
         aiExtracted: true,
         confidence: matched.confidence,
         rawText: matched.rawText,
@@ -429,9 +442,9 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
       conferenceGrid.push({
         position: pos,
         driverId: fallbackDriverId,
-        qualifyingPosition: unid?.qualifyingPosition ?? priorQualifyingByDriver.get(fallbackDriverId) ?? null,
+        qualifyingPosition: null,
         status: unid?.status || 'FINISHED',
-        fastestLap: Boolean(unid?.fastestLap),
+        fastestLap: fastestLapPointEnabled ? Boolean(unid?.fastestLap) : false,
         aiExtracted: false,
         confidence: unid?.confidence ?? 0,
         rawText: unid?.rawText || '',
@@ -444,14 +457,16 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
   }
 
   // Garante no máximo 1 volta mais rápida marcada inicialmente na grade de conferência
-  let flAssigned = false;
-  for (const row of conferenceGrid) {
-    if (row.fastestLap) {
-      if (!flAssigned && row.status !== 'DSQ') {
-        flAssigned = true;
-      } else {
-        row.fastestLap = false;
-        row.needsReview = true;
+  if (fastestLapPointEnabled) {
+    let flAssigned = false;
+    for (const row of conferenceGrid) {
+      if (row.fastestLap) {
+        if (!flAssigned && row.status !== 'DSQ') {
+          flAssigned = true;
+        } else {
+          row.fastestLap = false;
+          row.needsReview = true;
+        }
       }
     }
   }
@@ -461,7 +476,7 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
   return {
     rows: mergedRows,
     warnings,
-    issues: blockingWarnings, // Compatibilidade retroativa com testes da Etapa 1
+    issues: blockingWarnings,
     missingMiddlePositions,
     conferenceGrid,
     extractedCount: mergedRows.length,
@@ -470,16 +485,90 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
   };
 }
 
+/**
+ * Resolve a etapa detectada pela IA a partir do detected_round_id ou do texto bruto
+ * lido no canto superior esquerdo da tela (PT/EN, diferenciando pistas invertidas/reverse).
+ */
+export function resolveDetectedRound({ detectedRoundId = null, detectedTrackName = '', rounds = [] } = {}) {
+  const cleanedTrack = String(detectedTrackName || '').trim();
+  const list = Array.isArray(rounds) ? rounds : [];
+  if (list.length === 0) {
+    return { detectedRoundId: null, detectedTrackName: cleanedTrack || null };
+  }
+
+  const rawId = String(detectedRoundId || '').trim();
+  if (rawId && rawId.toLowerCase() !== 'null' && rawId.toLowerCase() !== 'none') {
+    const exact = list.find((r) => r.id === rawId);
+    if (exact) {
+      return { detectedRoundId: exact.id, detectedTrackName: cleanedTrack || null };
+    }
+  }
+
+  if (!cleanedTrack) {
+    return { detectedRoundId: null, detectedTrackName: null };
+  }
+
+  const trackToken = normalizeTextToken(cleanedTrack);
+  if (!trackToken) {
+    return { detectedRoundId: null, detectedTrackName: cleanedTrack };
+  }
+
+  const isReverseMentioned = /\b(reverse|invertid[ao]|reversed|rev)\b/.test(trackToken);
+  // Ordena priorizando etapas abertas (não concluídas)
+  const orderedRounds = [
+    ...list.filter((r) => r.isOpen !== false && r.status !== 'COMPLETED'),
+    ...list.filter((r) => r.isOpen === false || r.status === 'COMPLETED')
+  ];
+
+  let bestRound = null;
+  let bestScore = 0;
+
+  for (const round of orderedRounds) {
+    const roundInverted = Boolean(round.isInverted);
+    if (roundInverted !== isReverseMentioned) continue;
+
+    const rawCandidates = [
+      round.shortName,
+      round.circuitName,
+      round.grandPrix,
+      round.country,
+      ...(Array.isArray(round.aliases) ? round.aliases : [])
+    ]
+      .map((val) => normalizeTextToken(val))
+      .filter((val) => val.length >= 3);
+
+    for (const cand of rawCandidates) {
+      let score = 0;
+      if (trackToken === cand) {
+        score = 100 + cand.length;
+      } else if (trackToken.includes(cand)) {
+        score = 60 + cand.length;
+      } else if (cand.includes(trackToken) && trackToken.length >= 4) {
+        score = 40 + trackToken.length;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestRound = round;
+      }
+    }
+  }
+
+  return {
+    detectedRoundId: bestRound ? bestRound.id : null,
+    detectedTrackName: cleanedTrack
+  };
+}
+
 export function validateVisionUploadDescriptor(payload, { requireImageData = false } = {}) {
   if (!payload || typeof payload !== 'object') {
     throw new Error('Payload de envio de imagem inválido.');
   }
   const { roundId, captureScope, images } = payload;
-  if (!roundId || typeof roundId !== 'string') {
-    throw new Error('Selecione uma etapa válida do calendário.');
+  if (roundId !== undefined && roundId !== null && roundId !== '' && typeof roundId !== 'string') {
+    throw new Error('Identificador de etapa inválido.');
   }
-  if (!ACCEPTED_SCOPE_IDS.has(String(captureScope || ''))) {
-    throw new Error('Selecione o tipo de sessão (Classificação ou Corrida Principal).');
+  if (captureScope !== undefined && !ACCEPTED_SCOPE_IDS.has(String(captureScope || 'RACE'))) {
+    throw new Error('Tipo de sessão inválido.');
   }
   if (!Array.isArray(images) || images.length < 1 || images.length > MAX_VISION_IMAGES) {
     throw new Error(`Selecione 1 ou ${MAX_VISION_IMAGES} imagens antes de continuar.`);
@@ -499,7 +588,6 @@ export function validateVisionUploadDescriptor(payload, { requireImageData = fal
       if (typeof img.base64Data !== 'string' || img.base64Data.length < 32) {
         throw new Error(`Conteúdo da imagem ${i + 1} ausente ou corrompido.`);
       }
-      // Estimativa de bytes decodificados a partir do tamanho base64
       const approxBytes = Math.ceil((img.base64Data.length * 3) / 4);
       if (approxBytes > MAX_IMAGE_BYTES) {
         throw new Error(`O payload da imagem ${i + 1} excede ${(MAX_IMAGE_BYTES / (1024 * 1024)).toFixed(0)} MB.`);

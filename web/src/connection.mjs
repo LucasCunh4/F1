@@ -153,11 +153,11 @@ export function createRealtimeClient() {
     notify({ type: 'disconnected' });
   }
 
-  async function createChampionship({ name, season = 2025, circuitIds, creator }) {
+  async function createChampionship({ name, season = 2025, circuitIds, creator, fastestLapPointEnabled = true }) {
     return fetchJson('/v1/championships', {
       method: 'POST',
       timeoutMs: 15000,
-      body: { name, season, circuitIds, creator }
+      body: { name, season, circuitIds, creator, fastestLapPointEnabled: fastestLapPointEnabled !== false }
     });
   }
 

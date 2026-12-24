@@ -35,6 +35,7 @@ export function initializeDatabase(sql, transactionSync) {
       season INTEGER NOT NULL,
       status TEXT NOT NULL CHECK(status IN ('ACTIVE', 'PLANNED', 'FINISHED')),
       scoring_config TEXT NOT NULL,
+      fastest_lap_point_enabled INTEGER NOT NULL DEFAULT 1 CHECK(fastest_lap_point_enabled IN (0, 1)),
       created_at TEXT NOT NULL
     );
 
@@ -124,6 +125,9 @@ export function initializeDatabase(sql, transactionSync) {
   const champCols = sql.exec("SELECT name FROM pragma_table_info('Championships')").toArray();
   if (!champCols.some((c) => c.name === 'code')) {
     sql.exec('ALTER TABLE Championships ADD COLUMN code TEXT;');
+  }
+  if (!champCols.some((c) => c.name === 'fastest_lap_point_enabled')) {
+    sql.exec('ALTER TABLE Championships ADD COLUMN fastest_lap_point_enabled INTEGER NOT NULL DEFAULT 1;');
   }
 
   const partCols = sql.exec("SELECT name FROM pragma_table_info('Participants')").toArray();

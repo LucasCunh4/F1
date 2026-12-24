@@ -139,6 +139,7 @@ export default {
             code,
             name: body.name || 'Campeonato F1 25',
             season: Number(body.season || 2025),
+            fastestLapPointEnabled: body.fastestLapPointEnabled !== false,
             circuitIds: body.circuitIds || [],
             creator: body.creator || null
           });
@@ -204,7 +205,7 @@ export default {
         return applyCors(Response.json({ v: PROTOCOL_VERSION, ...result }), origin);
       }
 
-      // Leitura de fotos por IA no contexto do campeonato específico: POST /v1/vision/prepare
+      // Leitura de fotos por IA no contexto do campeonato específico (com detecção automática de pista): POST /v1/vision/prepare
       if (url.pathname === '/v1/vision/prepare' && request.method === 'POST') {
         if (!String(env.GEMINI_API_KEY || '').trim()) {
           throw new AppError(
@@ -235,20 +236,21 @@ export default {
           : [];
         body.images = null;
 
-        // Consulta apenas metadados/grid humano/lock no Durable Object da liga (nenhum byte de imagem entra no SQLite)
+        // Consulta apenas metadados/calendário/grid humano/lock no Durable Object (nenhum byte de imagem entra no SQLite)
         const context = await hub.acquireVisionContext({
           lockId,
           championshipId: body.championshipId || null,
-          roundId: body.roundId
+          roundId: body.roundId || null
         });
 
         try {
           const visionResult = await processResultImagesWithGemini({
             env,
-            captureScope: body.captureScope,
+            captureScope: 'RACE',
             roundInfo: context.round,
+            rounds: context.rounds,
             participants: context.participants,
-            priorQualifying: context.priorQualifying,
+            fastestLapPointEnabled: context.fastestLapPointEnabled,
             images: transientImages
           });
 
@@ -256,7 +258,7 @@ export default {
             Response.json({
               v: PROTOCOL_VERSION,
               code: context.code || code,
-              roundId: context.round.id,
+              roundId: visionResult.detectedRoundId || context.round?.id || null,
               championshipId: context.championshipId,
               vision: visionResult
             }),
@@ -269,7 +271,8 @@ export default {
           transientImages.length = 0;
           await hub.releaseVisionLock({
             lockId,
-            roundId: context.round.id
+            lockKey: context.lockKey,
+            roundId: context.round?.id || null
           }).catch(() => {});
         }
       }

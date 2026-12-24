@@ -6,7 +6,8 @@ import { DRIVERS_2025, TEAMS_BY_ID } from '../../shared/grid-2025.mjs';
 import {
   normalizeCaptureScope,
   validateVisionUploadDescriptor,
-  mergeVisionExtractions
+  mergeVisionExtractions,
+  resolveDetectedRound
 } from '../../shared/vision-contract.mjs';
 import { AppError } from './protocol.mjs';
 
@@ -29,7 +30,13 @@ const VISION_RESPONSE_SCHEMA = {
   properties: {
     detected_session_type: {
       type: 'STRING',
-      enum: ['RACE', 'QUALIFYING', 'UNKNOWN']
+      enum: ['RACE', 'UNKNOWN']
+    },
+    detected_round_id: {
+      type: 'STRING'
+    },
+    detected_track_name: {
+      type: 'STRING'
     },
     general_notes: {
       type: 'STRING'
@@ -51,7 +58,6 @@ const VISION_RESPONSE_SCHEMA = {
                 driver_id: { type: 'STRING' },
                 raw_driver_text: { type: 'STRING' },
                 team_hint: { type: 'STRING' },
-                qualifying_position: { type: 'INTEGER' },
                 status: {
                   type: 'STRING',
                   enum: ['FINISHED', 'DNF', 'DSQ', 'DNS']
@@ -74,7 +80,7 @@ const VISION_RESPONSE_SCHEMA = {
       }
     }
   },
-  required: ['detected_session_type', 'images']
+  required: ['detected_session_type', 'detected_round_id', 'detected_track_name', 'images']
 };
 
 export function sanitizePureBase64(raw) {
@@ -170,13 +176,13 @@ async function discoverActiveFlashModels(apiKey, timeoutMs = 5000) {
   }
 }
 
-function buildPromptText({ captureScope, roundInfo, participants = [], imageCount }) {
-  const normalizedScope = normalizeCaptureScope(captureScope);
-  const sessionLabel =
-    normalizedScope === 'QUALIFYING'
-      ? 'QUALIFYING (grid de largada 1..20; fastest_lap sempre false)'
-      : 'RACE (resultado final 1..20, status FINISHED/DNF/DSQ/DNS e fastest_lap)';
-
+function buildPromptText({
+  rounds = [],
+  roundInfo = null,
+  participants = [],
+  fastestLapPointEnabled = true,
+  imageCount
+}) {
   const driversById = new Map(DRIVERS_2025.map((d) => [d.id, d]));
   const humanDriverIds = new Set();
 
@@ -188,7 +194,7 @@ function buildPromptText({ captureScope, roundInfo, participants = [], imageCoun
       if (!driverId || !photoName || !official) return null;
       humanDriverIds.add(driverId);
       const team = TEAMS_BY_ID[official.teamId]?.name || official.teamId;
-      return `- Se aparecer "${photoName}" na foto, mapeie OBRIGATORIAMENTE para driver_id="${driverId}" (equipe ${team}, substituindo ${official.name}).`;
+      return `- Se aparecer "${photoName}" na foto, mapeie OBRIGATORIAMENTE para driver_id="${driverId}" (equipe ${team}; vaga exclusiva deste jogador humano — o piloto oficial original não corre nesta vaga).`;
     })
     .filter(Boolean);
 
@@ -204,21 +210,45 @@ function buildPromptText({ captureScope, roundInfo, participants = [], imageCoun
     ? ['JOGADORES HUMANOS NESTE CAMPEONATO (PRIORIDADE MÁXIMA):', ...humanMappings].join('\n')
     : '';
 
-  const roundTag = roundInfo
-    ? `Etapa ${roundInfo.roundNumber}: ${roundInfo.circuitName || roundInfo.grandPrix || ''}.`
+  const calendarList = (Array.isArray(rounds) && rounds.length > 0
+    ? rounds
+    : (roundInfo ? [roundInfo] : [])
+  ).map((r) => {
+    const label = r.shortName || r.circuitName || r.grandPrix || r.id;
+    const aliasList = Array.isArray(r.aliases) && r.aliases.length > 0
+      ? ` [${r.aliases.slice(0, 5).join(', ')}]`
+      : '';
+    const modeTag = r.isInverted ? 'INVERTIDA/REVERSE' : 'NORMAL';
+    const statusTag = r.isOpen === false || r.status === 'COMPLETED' ? 'CONCLUÍDA' : 'ABERTA';
+    return `- ${r.id} | Etapa ${r.roundNumber} | ${label}${aliasList} | ${modeTag} | ${statusTag}`;
+  });
+
+  const calendarSection = calendarList.length > 0
+    ? [
+        'ETAPAS DO CALENDÁRIO DESTE CAMPEONATO (round_id | Etapa | Pista [equivalentes PT/EN] | Sentido | Status):',
+        ...calendarList
+      ].join('\n')
     : '';
 
+  const fastestLapRule = fastestLapPointEnabled
+    ? '- `fastest_lap`: true apenas na linha com ícone/destaque roxo de melhor volta; false nas demais.'
+    : '- `fastest_lap`: SEMPRE false em todas as linhas (este campeonato não usa ponto extra de volta mais rápida).';
+
   return [
-    `Extraia a tabela de resultados do jogo F1 25 em JSON. Sessão: ${sessionLabel}. ${roundTag} Fotos: ${imageCount}.`,
+    `Extraia o resultado de CORRIDA (RACE) do jogo F1 25 em JSON. Fotos: ${imageCount}.`,
+    calendarSection,
     humanSection,
     'PILOTOS IA RESTANTES DO GRID 2025 (driver_id | Nome (Código #Número, Equipe)):',
     aiDriversRoster,
     'REGRAS:',
+    '- LEITURA DA PISTA: Leia o nome da pista/Grande Prêmio no CANTO SUPERIOR ESQUERDO da tela de resultados do F1 25 (pode estar em português ou inglês, e pode indicar "Invertida" / "Invertido" / "Reverse").',
+    '- Copie o texto bruto lido no canto superior esquerdo em `detected_track_name` (ou "" se não aparecer).',
+    '- Preencha `detected_round_id` com o `round_id` exato da lista de ETAPAS acima que corresponde à pista e ao sentido (normal vs invertida/reverse). Se houver mais de uma etapa na mesma pista, prefira a marcada como ABERTA. Se não conseguir identificar com segurança, retorne `detected_round_id: ""`.',
+    '- `detected_session_type`: "RACE" (ou "UNKNOWN" se a foto não for de resultados).',
     '- Retorne em `images` cada foto separada (`image_index`: 1 ou 2).',
     '- Respeite primeiro os nomes exatos dos JOGADORES HUMANOS acima; para os demais, associe sobrenomes ou abreviações ao `driver_id` de IA correspondente. Se aparecer gamertag desconhecida, deduza pela equipe caso o companheiro já esteja na tabela (confidence ~0.78); se ilegível/ambíguo, use `driver_id: ""`, copie o texto em `raw_driver_text` e indique `team_hint`/`notes`.',
     '- `status`: "FINISHED" (tempo/+volta), "DNF" (DNF/RET/NC), "DSQ" (DSQ/DQ) ou "DNS".',
-    '- `fastest_lap`: true apenas na linha com ícone/destaque roxo de melhor volta em RACE (sempre false em QUALIFYING).',
-    '- `qualifying_position`: preencha 1..20 somente se houver coluna GRID visível em RACE; senão 0.',
+    fastestLapRule,
     '- Se ilegível, `is_readable: false` e motivo curto em `image_notes`.'
   ].filter(Boolean).join('\n');
 }
@@ -283,10 +313,11 @@ function extractStructuredGeminiResponse(responseJson, model) {
 
 export async function processResultImagesWithGemini({
   env,
-  captureScope,
+  captureScope = 'RACE',
   roundInfo = null,
+  rounds = [],
   participants = [],
-  priorQualifying = {},
+  fastestLapPointEnabled = true,
   images = [],
   perAttemptTimeoutMs = PER_ATTEMPT_TIMEOUT_MS,
   totalBudgetMs = TOTAL_BUDGET_MS
@@ -301,7 +332,7 @@ export async function processResultImagesWithGemini({
   }
 
   const configuredModel = normalizeModelId(env?.GEMINI_MODEL) || DEFAULT_GEMINI_MODEL;
-  const normalizedScope = normalizeCaptureScope(captureScope);
+  const normalizedScope = normalizeCaptureScope(captureScope || 'RACE');
 
   for (let i = 0; i < images.length; i += 1) {
     const img = images[i];
@@ -320,17 +351,22 @@ export async function processResultImagesWithGemini({
 
   validateVisionUploadDescriptor(
     {
-      roundId: roundInfo?.id || 'round-check',
+      roundId: roundInfo?.id || null,
       captureScope: normalizedScope,
       images
     },
     { requireImageData: true }
   );
 
+  const calendarRounds = Array.isArray(rounds) && rounds.length > 0
+    ? rounds
+    : (roundInfo ? [roundInfo] : []);
+
   const promptText = buildPromptText({
-    captureScope: normalizedScope,
+    rounds: calendarRounds,
     roundInfo,
     participants,
+    fastestLapPointEnabled: fastestLapPointEnabled !== false,
     imageCount: images.length
   });
 
@@ -559,13 +595,9 @@ export async function processResultImagesWithGemini({
   }
 
   const extractedImages = Array.isArray(structured?.images) ? structured.images : [];
-  const priorQualMap = new Map(
-    Object.entries(priorQualifying || {}).map(([driverId, qPos]) => [driverId, Number(qPos)])
-  );
-
   const merged = mergeVisionExtractions(extractedImages, DRIVERS_2025, {
     participants,
-    priorQualifyingByDriver: priorQualMap
+    fastestLapPointEnabled: fastestLapPointEnabled !== false
   });
 
   const totalEntriesFound = extractedImages.reduce(
@@ -600,26 +632,20 @@ export async function processResultImagesWithGemini({
     );
   }
 
-  if (structured?.detected_session_type === 'QUALIFYING' && normalizedScope === 'RACE') {
-    merged.warnings.unshift({
-      type: 'SESSION_MISMATCH',
-      severity: 'warning',
-      message: 'A imagem parece ser de Classificação (Qualifying), mas você selecionou Corrida Principal. Confira antes de confirmar.'
-    });
-  } else if (structured?.detected_session_type === 'RACE' && normalizedScope === 'QUALIFYING') {
-    merged.warnings.unshift({
-      type: 'SESSION_MISMATCH',
-      severity: 'warning',
-      message: 'A imagem parece ser de Corrida Principal, mas você selecionou Classificação (Qualifying). Confira antes de confirmar.'
-    });
-  }
+  const resolvedTrack = resolveDetectedRound({
+    detectedRoundId: structured?.detected_round_id || '',
+    detectedTrackName: structured?.detected_track_name || '',
+    rounds: calendarRounds
+  });
 
   return {
     status: 'EXTRACTED',
     model: usedModel,
     attemptedModels,
-    captureScope: normalizedScope,
-    detectedSessionType: structured?.detected_session_type || 'UNKNOWN',
+    captureScope: 'RACE',
+    detectedSessionType: structured?.detected_session_type || 'RACE',
+    detectedRoundId: resolvedTrack.detectedRoundId,
+    detectedTrackName: resolvedTrack.detectedTrackName,
     generalNotes: structured?.general_notes || '',
     imagesProcessed: images.length,
     imagesDiscardedImmediately: true,

@@ -12,8 +12,9 @@ export const GRID_SIZE = 20;
 export const RACE_STATUSES = Object.freeze(['FINISHED', 'DNF', 'DSQ', 'DNS']);
 
 export const DEFAULT_SCORING_CONFIG = Object.freeze({
-  format: 'QUALIFYING_AND_MAIN_RACE',
+  format: 'MAIN_RACE',
   sprintEnabled: false,
+  fastestLapPointEnabled: true,
   racePoints: RACE_POINTS_TABLE,
   fastestLapBonus: FASTEST_LAP_BONUS,
   fastestLapMaxPosition: FASTEST_LAP_MAX_POSITION
@@ -32,8 +33,9 @@ export function createEmptyPositionCounts(maxPos = GRID_SIZE) {
  * Regras:
  * - FINISHED: pontua conforme tabela (1º=25 ... 10º=1, 11º+=0).
  * - DNF / DSQ / DNS: 0 pontos base e 0 pontos extras.
- * - Volta mais rápida: +1 ponto adicional apenas se status === 'FINISHED' e finishPosition entre 1 e 10.
- * - Registro estatístico da volta mais rápida: preservado mesmo fora do top 10 ou em DNF,
+ * - Volta mais rápida: +1 ponto adicional apenas se config.fastestLapPointEnabled !== false,
+ *   status === 'FINISHED' e finishPosition entre 1 e 10.
+ * - Registro estatístico da volta mais rápida: preservado quando a opção está ativa,
  *   EXCETO em caso de DSQ (desclassificação invalida o registro da volta mais rápida).
  */
 export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG) {
@@ -57,20 +59,21 @@ export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG
     qualifyingPosition = parsedQ;
   }
 
+  const flPointEnabled = config?.fastestLapPointEnabled !== false;
   const rawFastestLap = Boolean(entry.fastestLap ?? entry.fastest_lap);
   // Em caso de DSQ, a volta mais rápida não é registrada nem para estatística individual.
   const recordedFastestLap = status === 'DSQ' ? false : rawFastestLap;
 
   const pointsTable = config?.racePoints || RACE_POINTS_TABLE;
   const maxFlPos = config?.fastestLapMaxPosition ?? FASTEST_LAP_MAX_POSITION;
-  const flBonusValue = config?.fastestLapBonus ?? FASTEST_LAP_BONUS;
+  const flBonusValue = flPointEnabled ? (config?.fastestLapBonus ?? FASTEST_LAP_BONUS) : 0;
 
   let basePoints = 0;
   let fastestLapPoints = 0;
 
   if (status === 'FINISHED') {
     basePoints = finishPosition <= pointsTable.length ? pointsTable[finishPosition - 1] : 0;
-    if (recordedFastestLap && finishPosition >= 1 && finishPosition <= maxFlPos) {
+    if (flPointEnabled && flBonusValue > 0 && recordedFastestLap && finishPosition >= 1 && finishPosition <= maxFlPos) {
       fastestLapPoints = flBonusValue;
     }
   }
@@ -133,7 +136,8 @@ export function computeChampionshipStandings({
   teams = [],
   participants = [],
   raceResults = [],
-  racePositions = []
+  racePositions = [],
+  scoringConfig = DEFAULT_SCORING_CONFIG
 }) {
   const teamsMap = teams.length
     ? Object.fromEntries(teams.map((t) => [t.id, {
@@ -163,23 +167,24 @@ export function computeChampionshipStandings({
   drivers.forEach((rawDriver, index) => {
     const driver = enrichDriverWithTeam(rawDriver, teamsMap);
     const participant = participantsByDriver.get(driver.id) || null;
-    const displayName = participant?.photoName || participant?.photo_name || participant?.name || driver.name;
+    const isHuman = Boolean(participant);
+    const displayName = isHuman ? (participant.photoName || participant.photo_name || participant.name) : driver.name;
     rowsByDriver.set(driver.id, {
       driverId: driver.id,
       code: driver.code,
       carNumber: driver.carNumber,
       driverName: driver.name,
       displayName,
-      nationality: driver.nationality,
-      flag: driver.flag,
+      nationality: isHuman ? 'Brasil' : driver.nationality,
+      flag: isHuman ? '🇧🇷' : driver.flag,
       teamId: driver.teamId,
       teamName: driver.teamName,
       teamColor: driver.teamColor,
       available: driver.available,
-      isParticipant: Boolean(participant),
+      isParticipant: isHuman,
       participantId: participant?.id || null,
-      participantName: participant?.photoName || participant?.photo_name || participant?.name || null,
-      photoName: participant?.photoName || participant?.photo_name || participant?.name || null,
+      participantName: isHuman ? displayName : null,
+      photoName: isHuman ? displayName : null,
       gridIndex: index,
       totalPoints: 0,
       wins: 0,
@@ -202,7 +207,7 @@ export function computeChampionshipStandings({
     const row = rowsByDriver.get(driverId);
     if (!row) continue;
 
-    const computed = calculateDriverRacePoints(pos);
+    const computed = calculateDriverRacePoints(pos, scoringConfig);
     if (computed.qualifyingPosition === 1) {
       row.poles += 1;
     }
@@ -257,14 +262,16 @@ export function computeConstructorStandings({
   teams = [],
   participants = [],
   raceResults = [],
-  racePositions = []
+  racePositions = [],
+  scoringConfig = DEFAULT_SCORING_CONFIG
 }) {
   const driverStandings = computeChampionshipStandings({
     drivers,
     teams,
     participants,
     raceResults,
-    racePositions
+    racePositions,
+    scoringConfig
   });
 
   const teamsList = teams.length
@@ -442,7 +449,8 @@ export function computeParticipantStatistics({
   rounds = [],
   raceResults = [],
   racePositions = [],
-  circuitId = null
+  circuitId = null,
+  scoringConfig = DEFAULT_SCORING_CONFIG
 }) {
   const activeParticipants = participants.filter((p) => (p.status || 'ACTIVE') === 'ACTIVE');
   const participant = activeParticipants.find((p) =>
@@ -497,7 +505,7 @@ export function computeParticipantStatistics({
     const rawPos = positionsByResultAndDriver.get(result.id);
     if (!rawPos) continue;
 
-    const computed = calculateDriverRacePoints(rawPos);
+    const computed = calculateDriverRacePoints(rawPos, scoringConfig);
     cumulativePoints += computed.totalPoints;
 
     const cId = round.circuitId || round.circuit_id;

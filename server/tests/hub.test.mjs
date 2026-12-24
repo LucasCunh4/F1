@@ -184,22 +184,48 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.equal(snap.rounds[0].result.submittedBy, 'LucasF1_25');
   assert.equal(snap.rounds[0].result.podium.length, 3);
   assert.equal(snap.rounds[0].result.podium[0].displayName, 'LucasF1_25');
+  assert.equal(snap.rounds[0].result.podium[0].flag, '🇧🇷');
   assert.equal(snap.rounds[1].status, 'NEXT');
   assert.equal(snap.standings[0].driverId, 'gabriel-bortoleto');
   assert.equal(snap.standings[0].displayName, 'LucasF1_25');
+  assert.equal(snap.standings[0].flag, '🇧🇷');
   assert.equal(snap.standings[0].totalPoints, 26);
   assert.equal(snap.standings[1].driverId, 'lewis-hamilton');
+  assert.equal(snap.standings[1].flag, '🇧🇷');
   assert.equal(snap.standings[1].totalPoints, 18);
   assert.equal(snap.constructorStandings.length, 10);
   assert.equal(snap.constructorStandings[0].totalPoints >= 26, true);
   assert.equal(snap.participantProfiles.length, 2);
 
-  // Preparação do contrato de visão computacional (sem persistir imagens)
+  // Campeonato com Volta Mais Rápida desativada NÃO soma +1 pt
+  const noFlHarness = createSqliteHubHarness();
+  const createdNoFl = noFlHarness.hub.initializeNewChampionship({
+    code: 'NOFL25',
+    name: 'Liga Sem VR',
+    season: 2025,
+    fastestLapPointEnabled: false,
+    circuitIds: ['italy-monza'],
+    creator: { driverId: 'lewis-hamilton', photoName: 'Matheus_44' }
+  });
+  assert.equal(createdNoFl.state.activeChampionship.fastestLapPointEnabled, false);
+  noFlHarness.hub.executeCommand({
+    id: 'req-nofl-res1',
+    type: 'save-round-result',
+    data: {
+      roundId: createdNoFl.state.rounds[0].id,
+      sessionMode: 'FULL',
+      positions
+    }
+  });
+  const noFlSnap = noFlHarness.hub.buildSnapshot();
+  assert.equal(noFlSnap.standings[0].totalPoints, 25);
+  assert.equal(noFlSnap.rounds[0].result.fastestLapDriver, null);
+
+  // Preparação do contrato de visão computacional (sem persistir imagens e com roundId opcional)
   const visionPrep = hub.executeCommand({
     id: 'req-vision-1',
     type: 'prepare-vision-upload',
     data: {
-      roundId: snap.rounds[1].id,
       captureScope: 'RACE',
       images: [
         { name: 'top10.jpg', mimeType: 'image/jpeg', sizeBytes: 420000, width: 1920, height: 1080 },
@@ -212,7 +238,7 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.ok(broadcasts.length >= 3);
 });
 
-test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0, fallback ordenado, timeout por tentativa e diagnóstico por modelo', async () => {
+test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0, fallback ordenado, detecção de pista e prompt sem piloto substituído', async () => {
   const {
     processResultImagesWithGemini,
     sanitizePureBase64,
@@ -238,6 +264,7 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
   const originalFetch = globalThis.fetch;
   try {
     const calledModels = [];
+    let capturedPrompt = '';
     globalThis.fetch = async (url, init) => {
       assert.equal(init.headers['x-goog-api-key'], 'test-secret-key');
       const urlStr = String(url);
@@ -247,6 +274,7 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
       }
 
       const parsedReq = JSON.parse(init.body);
+      capturedPrompt = parsedReq.contents[0].parts[0].text;
       const sentInline = parsedReq.contents[0].parts[2].inlineData.data;
       assert.equal(sentInline.includes('data:'), false);
       assert.equal(/\s/.test(sentInline), false);
@@ -285,6 +313,8 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
               parts: [{
                 text: JSON.stringify({
                   detected_session_type: 'RACE',
+                  detected_round_id: 'rnd-2',
+                  detected_track_name: 'Áustria Invertida',
                   general_notes: 'Reflexo leve',
                   images: [
                     {
@@ -323,13 +353,21 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
     const out = await processResultImagesWithGemini({
       env: { GEMINI_API_KEY: '  test-secret-key\n' },
       captureScope: 'RACE',
-      roundInfo: { id: 'rnd-1', roundNumber: 1, grandPrix: 'GP de São Paulo' },
+      rounds: [
+        { id: 'rnd-1', roundNumber: 1, shortName: 'Áustria', isInverted: false, isOpen: true, aliases: ['Austria', 'Red Bull Ring'] },
+        { id: 'rnd-2', roundNumber: 2, shortName: 'Áustria Invertida', isInverted: true, isOpen: true, aliases: ['Austria Reverse', 'Áustria Invertida'] }
+      ],
       participants: [{ name: 'Lucas', driverId: 'gabriel-bortoleto' }],
+      fastestLapPointEnabled: true,
       images,
       perAttemptTimeoutMs: 60,
       totalBudgetMs: 10000
     });
 
+    assert.equal(capturedPrompt.includes('Gabriel Bortoleto'), false);
+    assert.equal(capturedPrompt.includes('Lucas'), true);
+    assert.equal(out.detectedRoundId, 'rnd-2');
+    assert.equal(out.detectedTrackName, 'Áustria Invertida');
     assert.deepEqual(calledModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']);
     assert.equal(out.model, 'gemini-2.0-flash');
     assert.equal(images[0].base64Data, '');

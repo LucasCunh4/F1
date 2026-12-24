@@ -153,7 +153,8 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
     qualifyingPosition: index + 1,
     finishPosition: index + 1,
     status: index === 19 ? 'DNF' : 'FINISHED',
-    fastestLap: driverId === 'gabriel-bortoleto'
+    fastestLap: driverId === 'gabriel-bortoleto',
+    fastestLapTime: driverId === 'gabriel-bortoleto' ? '1:07.845' : null
   }));
 
   hub.executeCommand({
@@ -185,6 +186,7 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.equal(snap.rounds[0].result.podium.length, 3);
   assert.equal(snap.rounds[0].result.podium[0].displayName, 'LucasF1_25');
   assert.equal(snap.rounds[0].result.podium[0].flag, '🇧🇷');
+  assert.equal(snap.rounds[0].result.fastestLapDriver?.fastestLapTime, '1:07.845');
   assert.equal(snap.rounds[1].status, 'NEXT');
   assert.equal(snap.standings[0].driverId, 'gabriel-bortoleto');
   assert.equal(snap.standings[0].displayName, 'LucasF1_25');
@@ -196,8 +198,11 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.equal(snap.constructorStandings.length, 10);
   assert.equal(snap.constructorStandings[0].totalPoints >= 26, true);
   assert.equal(snap.participantProfiles.length, 2);
+  const lucasProfile = snap.participantProfiles.find((p) => p.driver.id === 'gabriel-bortoleto');
+  assert.equal(lucasProfile.overall.fastestLaps, 1);
+  assert.equal(lucasProfile.overall.fastestLapRecords[0].fastestLapTime, '1:07.845');
 
-  // Campeonato com Volta Mais Rápida desativada NÃO soma +1 pt
+  // Campeonato com Volta Mais Rápida desativada NÃO soma +1 pt, persiste tempo e ignora VR de bot nas estatísticas humanas
   const noFlHarness = createSqliteHubHarness();
   const createdNoFl = noFlHarness.hub.initializeNewChampionship({
     code: 'NOFL25',
@@ -219,7 +224,10 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   });
   const noFlSnap = noFlHarness.hub.buildSnapshot();
   assert.equal(noFlSnap.standings[0].totalPoints, 25);
-  assert.equal(noFlSnap.rounds[0].result.fastestLapDriver, null);
+  assert.equal(noFlSnap.rounds[0].result.fastestLapDriver?.fastestLapTime, '1:07.845');
+  assert.equal(noFlSnap.participantProfiles.length, 1);
+  assert.equal(noFlSnap.participantProfiles[0].overall.fastestLaps, 0);
+  assert.equal(noFlSnap.participantProfiles[0].overall.fastestLapRecords.length, 0);
 
   // Preparação do contrato de visão computacional (sem persistir imagens e com roundId opcional)
   const visionPrep = hub.executeCommand({
@@ -315,6 +323,8 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
                   detected_session_type: 'RACE',
                   detected_round_id: 'rnd-2',
                   detected_track_name: 'Áustria Invertida',
+                  fastest_lap_driver_id: 'gabriel-bortoleto',
+                  fastest_lap_time: '1:06.912',
                   general_notes: 'Reflexo leve',
                   images: [
                     {
@@ -368,6 +378,8 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
     assert.equal(capturedPrompt.includes('Lucas'), true);
     assert.equal(out.detectedRoundId, 'rnd-2');
     assert.equal(out.detectedTrackName, 'Áustria Invertida');
+    assert.equal(out.fastestLapDriverId, 'gabriel-bortoleto');
+    assert.equal(out.fastestLapTime, '1:06.912');
     assert.deepEqual(calledModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']);
     assert.equal(out.model, 'gemini-2.0-flash');
     assert.equal(images[0].base64Data, '');

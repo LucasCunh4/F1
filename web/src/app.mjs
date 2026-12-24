@@ -139,11 +139,14 @@ const uiState = {
     submitting: false
   },
 
-  // Aba 4: Enviar resultado (apenas Corrida, detecção automática de pista)
+  // Aba 4: Enviar resultado (apenas Corrida, detecção automática de pista e volta mais rápida)
   submitRoundId: '',
   detectedRoundAuto: false,
   detectedTrackName: '',
   showRoundSelectorOverride: false,
+  fastestLapDriverId: '',
+  fastestLapTime: '',
+  fastestLapAlertType: '', // '' | 'MISSING_BOTH' | 'MISSING_TIME'
   visionPhotos: [], // até 2 itens: [{ url, base64Data, name, mimeType, sizeBytes, width, height }]
   visionCompressing: false,
   visionAnalyzing: false,
@@ -206,7 +209,6 @@ function updateBrowserUrlCode(code) {
 
 function buildDefaultManualRows(data, roundId) {
   if (!data) return [];
-  const flEnabled = data.activeChampionship?.fastestLapPointEnabled !== false;
   const round = data.rounds.find((r) => r.id === roundId) || null;
   if (round?.result?.positions?.length === 20) {
     return [...round.result.positions]
@@ -215,7 +217,7 @@ function buildDefaultManualRows(data, roundId) {
         driverId: pos.driverId,
         finishPosition: pos.finishPosition,
         status: pos.status || 'FINISHED',
-        fastestLap: flEnabled ? Boolean(pos.fastestLap) : false
+        fastestLap: pos.status === 'DSQ' ? false : Boolean(pos.fastestLap)
       }));
   }
   return data.drivers.map((d, idx) => ({
@@ -247,6 +249,13 @@ function syncManualRowsWithRound(forceReset = false) {
 
   if ((forceReset && !hasVisionDraft) || uiState.manualRows.length !== 20) {
     uiState.manualRows = buildDefaultManualRows(data, uiState.submitRoundId);
+    if (!hasVisionDraft) {
+      const round = data.rounds.find((r) => r.id === uiState.submitRoundId) || null;
+      const flEntry = round?.result?.positions?.find((p) => p.fastestLap && p.status !== 'DSQ') || null;
+      uiState.fastestLapDriverId = flEntry?.driverId || '';
+      uiState.fastestLapTime = flEntry?.fastestLapTime || '';
+      uiState.fastestLapAlertType = '';
+    }
   }
 }
 
@@ -972,7 +981,7 @@ function renderCalendarView() {
           const st = formatRoundStatus(round.status);
           const hasConfirmedRace = round.result?.processingStatus === 'CONFIRMED';
           const winner = round.result?.winnerDriver;
-          const flDriver = flEnabled ? round.result?.fastestLapDriver : null;
+          const flDriver = round.result?.fastestLapDriver || null;
 
           return `
             <article class="round-card ${round.status === 'NEXT' ? 'round-next' : ''}">
@@ -1009,7 +1018,7 @@ function renderCalendarView() {
                 <div class="round-highlights">
                   <div class="round-winners-strip">
                     <span>🏆 <strong>${winner?.isParticipant ? '🇧🇷 ' : ''}${escapeHtml(winner?.displayName || winner?.driverName || '—')}</strong></span>
-                    ${flDriver ? `<span>⏱ ${flDriver.isParticipant ? '🇧🇷 ' : ''}${escapeHtml(flDriver.displayName || flDriver.driverName)}</span>` : ''}
+                    ${flDriver ? `<span>⏱ ${flDriver.isParticipant ? '🇧🇷 ' : ''}${escapeHtml(flDriver.displayName || flDriver.driverName)}${flDriver.fastestLapTime ? ` · <strong class="tabular">${escapeHtml(flDriver.fastestLapTime)}</strong>` : ''}</span>` : ''}
                   </div>
                 </div>
               ` : ''}
@@ -1043,7 +1052,7 @@ function renderCalendarView() {
 }
 
 /* ==========================================================================
-   3. ESTATÍSTICAS INDIVIDUAIS
+   3. ESTATÍSTICAS INDIVIDUAIS (APENAS PILOTOS HUMANOS)
    ========================================================================== */
 function renderStatsView() {
   const container = document.getElementById('view-stats');
@@ -1053,7 +1062,6 @@ function renderStatsView() {
     return;
   }
 
-  const flEnabled = data.activeChampionship?.fastestLapPointEnabled !== false;
   const scoringConfig = data.activeChampionship?.scoringConfig || undefined;
   const participants = data.participants || [];
   if (participants.length === 0) {
@@ -1116,6 +1124,7 @@ function renderStatsView() {
 
   const activeScope = profile.selectedCircuit ? profile.selectedCircuit.stats : profile.overall;
   const activeHistory = profile.selectedCircuit ? profile.selectedCircuit.history : profile.chronologicalHistory;
+  const fastestLapRecords = activeScope.fastestLapRecords || [];
   const teamColor = profile.driver.teamColor || '#E10600';
   const selectedIsMe = Boolean(myParticipantId && profile.participant.id === myParticipantId);
 
@@ -1209,17 +1218,36 @@ function renderStatsView() {
           ${activeScope.bestFinish !== null ? `P${activeScope.bestFinish}` : '—'}<span class="kpi-sep">/</span>${activeScope.worstFinish !== null ? `P${activeScope.worstFinish}` : '—'}
         </span>
       </div>
-      ${flEnabled ? `
-        <div class="kpi-card">
-          <span class="kpi-label">Volta Rápida</span>
-          <span class="kpi-value">${activeScope.fastestLaps}</span>
-        </div>
-      ` : ''}
+      <div class="kpi-card">
+        <span class="kpi-label">Volta Rápida</span>
+        <span class="kpi-value">${activeScope.fastestLaps}</span>
+      </div>
       <div class="kpi-card">
         <span class="kpi-label">DNF / DSQ</span>
         <span class="kpi-value">${activeScope.dnfDsqCount}</span>
       </div>
     </div>
+
+    ${fastestLapRecords.length > 0 ? `
+      <div class="card">
+        <div class="card-row-between" style="margin-bottom:8px">
+          <h3 class="card-subtitle">⏱ Voltas Mais Rápidas (${fastestLapRecords.length})</h3>
+        </div>
+        <div class="fl-records-list">
+          ${fastestLapRecords.map((rec) => `
+            <div class="fl-record-row">
+              <div style="min-width:0">
+                <div class="fl-record-track">${escapeHtml(rec.flag)} ${escapeHtml(rec.shortName || rec.grandPrix)}</div>
+                <div class="fl-record-meta">Etapa ${rec.roundNumber}${rec.raceDate ? ` · ${escapeHtml(formatDateBr(rec.raceDate))}` : ''}</div>
+              </div>
+              <span class="fl-time-pill tabular ${rec.fastestLapTime ? '' : 'empty'}">
+                ${rec.fastestLapTime ? escapeHtml(rec.fastestLapTime) : 'Sem tempo'}
+              </span>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : ''}
 
     <div class="card">
       <div class="card-row-between" style="margin-bottom:8px">
@@ -1264,9 +1292,9 @@ function renderStatsView() {
                 <strong>${item.roundNumber}</strong>
               </div>
               <div style="min-width:0">
-                <div style="font-weight:700;font-size:0.9rem">
-                  ${escapeHtml(item.flag)} ${escapeHtml(item.grandPrix)}
-                  ${flEnabled && item.fastestLap ? `<span class="fl-badge">VR</span>` : ''}
+                <div style="font-weight:700;font-size:0.9rem;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span>${escapeHtml(item.flag)} ${escapeHtml(item.shortName || item.grandPrix)}</span>
+                  ${item.fastestLap ? `<span class="fl-badge">VR${item.fastestLapTime ? ` ${escapeHtml(item.fastestLapTime)}` : ''}</span>` : ''}
                 </div>
                 <div style="font-size:0.76rem;color:var(--text-secondary)">
                   Chegada: ${item.status === 'FINISHED' ? `P${item.finishPosition}` : escapeHtml(item.status)}
@@ -1284,7 +1312,7 @@ function renderStatsView() {
 }
 
 /* ==========================================================================
-   4. ENVIAR RESULTADO (APENAS CORRIDA · DETECÇÃO AUTOMÁTICA DA PISTA PELA IA)
+   4. ENVIAR RESULTADO (APENAS CORRIDA · 1 FOTO COM AUTOPREENCHIMENTO · VR UNIVERSAL)
    ========================================================================== */
 function renderSubmitView() {
   const container = document.getElementById('view-submit');
@@ -1319,12 +1347,17 @@ function renderSubmitView() {
   const willOverwriteConfirmed = isOverwritingConfirmedRace(selectedRound);
   const hasVisionDraft = Boolean(uiState.visionSummary);
 
+  const summaryWarnings = hasVisionDraft ? (uiState.visionSummary.warnings || []) : [];
+  const hasActionableWarnings = summaryWarnings.some((w) => w.severity !== 'info');
+
   const visionSummaryHtml = hasVisionDraft
     ? `
-      <div class="vision-summary-box ${uiState.visionSummary.warnings?.length ? 'has-warnings' : ''}" style="margin-bottom:12px">
+      <div class="vision-summary-box ${hasActionableWarnings ? 'has-warnings' : ''}" style="margin-bottom:12px">
         <div class="card-row-between">
-          <strong style="color:${uiState.visionSummary.warnings?.length ? 'var(--amber)' : 'var(--emerald)'};font-size:0.86rem">
-            ${uiState.visionSummary.warnings?.length ? `⚠️ ${uiState.visionSummary.extractedCount}/20 lidos · Revise os alertas` : `✓ ${uiState.visionSummary.extractedCount}/20 lidos com sucesso`}
+          <strong style="color:${hasActionableWarnings ? 'var(--amber)' : 'var(--emerald)'};font-size:0.86rem">
+            ${hasActionableWarnings
+              ? `⚠️ ${uiState.visionSummary.extractedCount}/20 lidos · Revise os alertas`
+              : `✓ ${uiState.visionSummary.extractedCount}/20 lidos com sucesso`}
           </strong>
           ${reviewRowsCount > 0 ? `
             <button type="button" class="btn btn-xs btn-outline" data-action="dismiss-all-row-warnings">
@@ -1332,9 +1365,9 @@ function renderSubmitView() {
             </button>
           ` : ''}
         </div>
-        ${uiState.visionSummary.warnings?.length ? `
+        ${summaryWarnings.length > 0 ? `
           <ul class="vision-warnings-list">
-            ${uiState.visionSummary.warnings.map((w) => `
+            ${summaryWarnings.map((w) => `
               <li class="vision-warning-item sev-${escapeHtml(w.severity || 'warning')}">${escapeHtml(w.message)}</li>
             `).join('')}
           </ul>
@@ -1343,10 +1376,7 @@ function renderSubmitView() {
     `
     : '';
 
-  // Bloco de etapa na conferência:
-  // - Se a IA identificou automaticamente: mostra selo discreto + botão Trocar
-  // - Se a IA não identificou (submitRoundId vazio): destaca seletor manual obrigatório
-  // - Se modo manual sem foto ou após clicar Trocar: mostra seletor manual normal
+  // Bloco de etapa na conferência
   let roundSelectorHtml = '';
   if (hasVisionDraft && uiState.detectedRoundAuto && selectedRound && !uiState.showRoundSelectorOverride) {
     roundSelectorHtml = `
@@ -1386,21 +1416,84 @@ function renderSubmitView() {
     `;
   }
 
+  // Bloco universal e sempre editável de Volta Mais Rápida (piloto + tempo)
+  let liveFlAlertMessage = '';
+  if (uiState.fastestLapAlertType === 'MISSING_BOTH' && !uiState.fastestLapDriverId) {
+    liveFlAlertMessage = 'Volta mais rápida não identificada nas imagens — defina piloto e tempo manualmente abaixo.';
+  } else if (
+    (uiState.fastestLapAlertType === 'MISSING_BOTH' || uiState.fastestLapAlertType === 'MISSING_TIME') &&
+    uiState.fastestLapDriverId &&
+    !uiState.fastestLapTime.trim()
+  ) {
+    liveFlAlertMessage = 'Tempo da volta mais rápida não identificado — preencha manualmente (ou salve sem tempo).';
+  }
+
+  const fastestLapEditorHtml = `
+    <div id="fastestLapEditorCard" class="fl-editor-card ${liveFlAlertMessage ? 'has-alert' : ''}">
+      <div class="fl-editor-header">
+        <span class="fl-editor-title">⏱ Volta Mais Rápida</span>
+        <span class="fl-mode-badge ${flEnabled ? 'active' : 'stat'}">
+          ${flEnabled ? '+1 pt (Top 10)' : 'Apenas estatística'}
+        </span>
+      </div>
+      ${liveFlAlertMessage ? `
+        <div id="fastestLapAlertBanner" class="fl-alert-banner" role="status">
+          ⚠️ ${escapeHtml(liveFlAlertMessage)}
+        </div>
+      ` : ''}
+      <div class="fl-editor-grid">
+        <div class="field-group">
+          <label class="field-label" for="fastestLapDriverSelect">Piloto</label>
+          <select id="fastestLapDriverSelect" class="select-control select-sm">
+            <option value="" ${!uiState.fastestLapDriverId ? 'selected' : ''}>Nenhum</option>
+            ${uiState.manualRows.map((row, idx) => {
+              const label = getDisplayDriverLabel(row.driverId, driversMap, participantsByDriver);
+              const isDsq = row.status === 'DSQ';
+              return `
+                <option value="${escapeHtml(row.driverId)}" ${row.driverId === uiState.fastestLapDriverId ? 'selected' : ''} ${isDsq ? 'disabled' : ''}>
+                  ${idx + 1}º · ${escapeHtml(label)}${isDsq ? ' (DSQ)' : ''}
+                </option>
+              `;
+            }).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="fastestLapTimeInput">Tempo</label>
+          <input
+            id="fastestLapTimeInput"
+            type="text"
+            inputmode="decimal"
+            maxlength="16"
+            class="input-control input-sm tabular"
+            placeholder="Ex.: 1:18.432"
+            value="${escapeHtml(uiState.fastestLapTime)}"
+          >
+        </div>
+      </div>
+    </div>
+  `;
+
   const manualGridHtml = uiState.manualEditorOpen
     ? `
       <form id="manualResultForm" style="margin-top:14px">
         ${visionSummaryHtml}
         ${roundSelectorHtml}
+        ${fastestLapEditorHtml}
 
         <div class="manual-grid-list">
           ${uiState.manualRows.map((row, idx) => {
             const posNumber = idx + 1;
+            const isFastestLapHolder = Boolean(
+              uiState.fastestLapDriverId &&
+              row.driverId === uiState.fastestLapDriverId &&
+              row.status !== 'DSQ'
+            );
             const previewCalc = calculateDriverRacePoints(
               {
                 qualifyingPosition: null,
                 finishPosition: posNumber,
                 status: row.status,
-                fastestLap: flEnabled ? row.fastestLap : false
+                fastestLap: isFastestLapHolder
               },
               scoringConfig
             );
@@ -1437,7 +1530,7 @@ function renderSubmitView() {
                   </select>
                   ${flEnabled ? `
                     <label class="fl-check-label" title="Volta mais rápida (+1 pt no Top 10)">
-                      <input type="checkbox" ${row.fastestLap ? 'checked' : ''} ${row.status === 'DSQ' ? 'disabled' : ''} data-manual-field="fastestLap" data-row-idx="${idx}">
+                      <input type="checkbox" ${isFastestLapHolder ? 'checked' : ''} ${row.status === 'DSQ' ? 'disabled' : ''} data-manual-field="fastestLap" data-row-idx="${idx}">
                       <span>VR</span>
                     </label>
                   ` : ''}
@@ -1472,7 +1565,7 @@ function renderSubmitView() {
     </div>
 
     <div class="card">
-      <!-- Área Única de Upload (1 a 2 fotos — pista detectada automaticamente) -->
+      <!-- Área Única de Upload (1 a 2 fotos — pista e volta rápida detectadas automaticamente) -->
       <div class="unified-upload-zone ${photos.length > 0 ? 'has-photos' : ''}">
         <div class="card-row-between" style="margin-bottom:10px">
           <strong style="font-size:0.88rem">Fotos da corrida</strong>
@@ -1707,7 +1800,7 @@ function renderMenuModal() {
           <button type="submit" class="btn btn-sm btn-secondary">Salvar</button>
         </form>
         <div style="margin-top:10px;font-size:0.76rem;color:var(--text-secondary)">
-          Volta Mais Rápida (+1 pt): <strong>${flEnabled ? 'Ativada' : 'Desativada'}</strong>
+          Volta Mais Rápida (+1 pt): <strong>${flEnabled ? 'Ativada' : 'Apenas estatística'}</strong>
         </div>
       </div>
     ` : ''}
@@ -1745,7 +1838,6 @@ function renderRoundDetailModal() {
   document.getElementById('roundModalTitle').textContent =
     `${round.circuit?.flag || '🏁'} ${getCircuitLabel(round.circuit)}`;
 
-  const flEnabled = data?.activeChampionship?.fastestLapPointEnabled !== false;
   const positions = round.result.positions || [];
   const myDriverId = getMyDriverId(data);
   const raceOrdered = [...positions].sort((a, b) => a.finishPosition - b.finishPosition);
@@ -1782,7 +1874,7 @@ function renderRoundDetailModal() {
                   <span class="flag-cell">${escapeHtml(flagIcon)}</span>
                   <span class="st-driver-name">${escapeHtml(p.displayName || p.driverName)}</span>
                   ${isMe ? `<span class="me-badge">VOCÊ</span>` : ''}
-                  ${flEnabled && p.fastestLap ? `<span class="fl-badge">VR</span>` : ''}
+                  ${p.fastestLap && p.status !== 'DSQ' ? `<span class="fl-badge">VR${p.fastestLapTime ? ` ${escapeHtml(p.fastestLapTime)}` : ''}</span>` : ''}
                 </div>
                 <div class="st-subline">${escapeHtml(p.teamName)}</div>
               </div>
@@ -2013,7 +2105,6 @@ async function runGeminiVisionAnalysis() {
 
   try {
     const data = getActiveData();
-    const flEnabled = data?.activeChampionship?.fastestLapPointEnabled !== false;
     const res = await client.prepareVisionUpload({
       championshipId: data?.activeChampionship?.id,
       captureScope: 'RACE',
@@ -2041,12 +2132,25 @@ async function runGeminiVisionAnalysis() {
       uiState.showRoundSelectorOverride = true;
     }
 
+    const detectedFlDriverId = vision.fastestLapDriverId || '';
+    const detectedFlTime = vision.fastestLapTime || '';
+    uiState.fastestLapDriverId = detectedFlDriverId;
+    uiState.fastestLapTime = detectedFlTime;
+    if (!detectedFlDriverId) {
+      uiState.fastestLapAlertType = 'MISSING_BOTH';
+    } else if (!detectedFlTime) {
+      uiState.fastestLapAlertType = 'MISSING_TIME';
+    } else {
+      uiState.fastestLapAlertType = '';
+    }
+
     uiState.manualRows = vision.conferenceGrid.map((row, idx) => ({
       driverId: row.driverId,
       finishPosition: idx + 1,
       status: row.status || 'FINISHED',
-      fastestLap: flEnabled ? Boolean(row.fastestLap) : false,
+      fastestLap: Boolean(detectedFlDriverId && row.driverId === detectedFlDriverId && row.status !== 'DSQ'),
       aiExtracted: Boolean(row.aiExtracted),
+      autoFilled: Boolean(row.autoFilled),
       confidence: typeof row.confidence === 'number' ? row.confidence : 1,
       deduplicated: Boolean(row.deduplicated),
       needsReview: Boolean(row.needsReview),
@@ -2054,11 +2158,15 @@ async function runGeminiVisionAnalysis() {
       warningMessages: Array.isArray(row.warningMessages) ? [...row.warningMessages] : []
     }));
 
+    const warningsList = Array.isArray(vision.warnings) ? vision.warnings : [];
+    const hasActionable = warningsList.some((w) => w.severity !== 'info');
+
     uiState.visionSummary = {
       model: vision.model || 'gemini-2.5-flash',
       extractedCount: vision.extractedCount || 0,
+      autoFilledCount: vision.autoFilledCount || 0,
       generalNotes: vision.generalNotes || '',
-      warnings: Array.isArray(vision.warnings) ? vision.warnings : []
+      warnings: warningsList
     };
 
     uiState.manualEditorOpen = true;
@@ -2068,7 +2176,7 @@ async function runGeminiVisionAnalysis() {
     if (confCard) confCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
     if (!matchedRound) {
       showToast('Leitura concluída! Selecione a pista antes de salvar.');
-    } else if (vision.warnings?.length) {
+    } else if (hasActionable) {
       showToast('Grade preenchida! Revise os alertas.');
     } else {
       showToast('Leitura concluída! Confira e salve.');
@@ -2105,6 +2213,9 @@ async function enterActiveChampionship(code, { initialSnapshot = null, openInvit
   uiState.detectedRoundAuto = false;
   uiState.detectedTrackName = '';
   uiState.showRoundSelectorOverride = false;
+  uiState.fastestLapDriverId = '';
+  uiState.fastestLapTime = '';
+  uiState.fastestLapAlertType = '';
   uiState.visionSummary = null;
   uiState.visionError = '';
   uiState.manualEditorOpen = false;
@@ -2235,6 +2346,14 @@ function wireEvents() {
       const submitBtn = document.querySelector('#joinSeatForm button[type="submit"]');
       if (submitBtn) {
         submitBtn.disabled = !uiState.joinFlow.selectedDriverId || !target.value.trim() || uiState.joinFlow.submitting;
+      }
+    } else if (target.id === 'fastestLapTimeInput') {
+      uiState.fastestLapTime = target.value;
+      if (target.value.trim() && uiState.fastestLapDriverId) {
+        const alertBanner = document.getElementById('fastestLapAlertBanner');
+        const flCard = document.getElementById('fastestLapEditorCard');
+        if (alertBanner) alertBanner.classList.add('hidden');
+        if (flCard) flCard.classList.remove('has-alert');
       }
     }
   });
@@ -2788,6 +2907,16 @@ function wireEvents() {
       return;
     }
 
+    if (target.id === 'fastestLapDriverSelect') {
+      const selectedDriverId = target.value || '';
+      uiState.fastestLapDriverId = selectedDriverId;
+      uiState.manualRows.forEach((r) => {
+        r.fastestLap = Boolean(selectedDriverId && r.driverId === selectedDriverId && r.status !== 'DSQ');
+      });
+      renderSubmitView();
+      return;
+    }
+
     if (target.dataset.action === 'change-round-date') {
       const data = getActiveData();
       await executeBackendMutation(
@@ -2817,10 +2946,16 @@ function wireEvents() {
         row.warningMessages = [];
       } else if (field === 'status') {
         row.status = target.value;
-        if (row.status === 'DSQ') row.fastestLap = false;
+        if (row.status === 'DSQ') {
+          row.fastestLap = false;
+          if (uiState.fastestLapDriverId === row.driverId) {
+            uiState.fastestLapDriverId = '';
+          }
+        }
         row.needsReview = false;
       } else if (field === 'fastestLap') {
         const checked = target.checked;
+        uiState.fastestLapDriverId = checked ? row.driverId : '';
         uiState.manualRows.forEach((r, i) => {
           r.fastestLap = i === idx ? checked : false;
         });
@@ -3003,7 +3138,6 @@ function wireEvents() {
     if (form.id === 'manualResultForm') {
       event.preventDefault();
       const data = getActiveData();
-      const flEnabled = data.activeChampionship?.fastestLapPointEnabled !== false;
       const targetRound = data.rounds.find((r) => r.id === uiState.submitRoundId) || null;
       if (!targetRound) {
         showToast('Selecione a pista da corrida antes de salvar.');
@@ -3021,13 +3155,20 @@ function wireEvents() {
         if (!confirmed) return;
       }
 
-      const positionsPayload = uiState.manualRows.map((r, idx) => ({
-        driverId: r.driverId,
-        qualifyingPosition: null,
-        finishPosition: idx + 1,
-        status: r.status || 'FINISHED',
-        fastestLap: flEnabled ? Boolean(r.fastestLap) : false
-      }));
+      const flDriverId = uiState.fastestLapDriverId || '';
+      const flTimeValue = uiState.fastestLapTime.trim() || null;
+
+      const positionsPayload = uiState.manualRows.map((r, idx) => {
+        const isFl = Boolean(flDriverId && r.driverId === flDriverId && r.status !== 'DSQ');
+        return {
+          driverId: r.driverId,
+          qualifyingPosition: null,
+          finishPosition: idx + 1,
+          status: r.status || 'FINISHED',
+          fastestLap: isFl,
+          fastestLapTime: isFl ? flTimeValue : null
+        };
+      });
 
       const saved = await executeBackendMutation(
         'save-round-result',
@@ -3048,6 +3189,9 @@ function wireEvents() {
         uiState.detectedRoundAuto = false;
         uiState.detectedTrackName = '';
         uiState.showRoundSelectorOverride = false;
+        uiState.fastestLapDriverId = '';
+        uiState.fastestLapTime = '';
+        uiState.fastestLapAlertType = '';
         uiState.manualEditorOpen = false;
         renderSubmitView();
       }

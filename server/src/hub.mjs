@@ -345,7 +345,7 @@ export class ChampionshipHub extends DurableObject {
     const rawPositions = rawResults.length > 0
       ? this.sql.exec(
           `SELECT p.id, p.race_result_id, p.driver_id, p.qualifying_position, p.finish_position,
-                  p.status, p.base_points, p.fastest_lap, p.fastest_lap_points, p.total_points
+                  p.status, p.base_points, p.fastest_lap, p.fastest_lap_time, p.fastest_lap_points, p.total_points
            FROM RacePositions p
            INNER JOIN RaceResults r ON r.id = p.race_result_id
            WHERE r.championship_id = ?
@@ -380,6 +380,7 @@ export class ChampionshipHub extends DurableObject {
         status: pos.status,
         basePoints: pos.base_points,
         fastestLap: Boolean(pos.fastest_lap),
+        fastestLapTime: pos.fastest_lap ? (pos.fastest_lap_time || null) : null,
         fastestLapPoints: pos.fastest_lap_points,
         totalPoints: pos.total_points
       });
@@ -397,7 +398,7 @@ export class ChampionshipHub extends DurableObject {
           : [];
       const winnerEntry = podium.find((p) => p.finishPosition === 1) || null;
       const fastestLapEntry =
-        res.processing_status === 'CONFIRMED' && activeScoringConfig.fastestLapPointEnabled !== false
+        res.processing_status === 'CONFIRMED'
           ? positions.find((p) => p.fastestLap && p.status !== 'DSQ') || null
           : null;
 
@@ -454,6 +455,7 @@ export class ChampionshipHub extends DurableObject {
         status: p.status,
         basePoints: p.base_points,
         fastestLap: Boolean(p.fastest_lap),
+        fastestLapTime: p.fastest_lap ? (p.fastest_lap_time || null) : null,
         fastestLapPoints: p.fastest_lap_points,
         totalPoints: p.total_points
       }));
@@ -821,16 +823,18 @@ export class ChampionshipHub extends DurableObject {
             const status = String(raw.status || 'FINISHED').toUpperCase();
             requireValue(RACE_STATUSES.includes(status), 'BAD_PAYLOAD');
 
-            const requestedFastestLap = champScoringConfig.fastestLapPointEnabled
-              ? Boolean(raw.fastestLap)
-              : false;
+            const requestedFastestLap = Boolean(raw.fastestLap);
+            const requestedFastestLapTime = requestedFastestLap
+              ? (raw.fastestLapTime ?? raw.fastest_lap_time ?? data.fastestLapTime ?? null)
+              : null;
 
             const computed = calculateDriverRacePoints(
               {
                 qualifyingPosition: null,
                 finishPosition: raw.finishPosition,
                 status,
-                fastestLap: requestedFastestLap
+                fastestLap: requestedFastestLap,
+                fastestLapTime: requestedFastestLapTime
               },
               champScoringConfig
             );
@@ -892,8 +896,8 @@ export class ChampionshipHub extends DurableObject {
             this.sql.exec(
               `INSERT INTO RacePositions (
                  id, race_result_id, driver_id, qualifying_position, finish_position,
-                 status, base_points, fastest_lap, fastest_lap_points, total_points
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                 status, base_points, fastest_lap, fastest_lap_time, fastest_lap_points, total_points
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
               `pos-${crypto.randomUUID().slice(0, 12)}`,
               resultId,
               row.driverId,
@@ -902,6 +906,7 @@ export class ChampionshipHub extends DurableObject {
               row.status,
               row.basePoints,
               row.fastestLap ? 1 : 0,
+              row.fastestLap ? (row.fastestLapTime || null) : null,
               row.fastestLapPoints,
               row.totalPoints
             );

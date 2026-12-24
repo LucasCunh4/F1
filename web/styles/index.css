@@ -1828,6 +1828,124 @@ button:disabled {
   margin-bottom: 8px;
 }
 
+.fl-editor-card {
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+}
+
+.fl-editor-card.has-alert {
+  border-color: rgba(245, 158, 11, 0.58);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.fl-editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.fl-editor-title {
+  font-size: 0.85rem;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.fl-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 0.67rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.fl-mode-badge.active {
+  background: var(--teal-fl-soft);
+  border: 1px solid rgba(0, 210, 190, 0.34);
+  color: var(--teal-fl);
+}
+
+.fl-mode-badge.stat {
+  background: var(--surface-3);
+  border: 1px solid var(--line-subtle);
+  color: var(--text-secondary);
+}
+
+.fl-alert-banner {
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 5px;
+  background: rgba(245, 158, 11, 0.14);
+  border-left: 3px solid var(--amber);
+  color: #FDE68A;
+  font-size: 0.77rem;
+  font-weight: 600;
+}
+
+.fl-editor-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(118px, 0.8fr);
+  gap: 8px;
+  align-items: end;
+}
+
+.fl-records-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fl-record-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border-left: 3px solid var(--teal-fl);
+}
+
+.fl-record-track {
+  font-weight: 700;
+  font-size: 0.86rem;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fl-record-meta {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.fl-time-pill {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: var(--teal-fl-soft);
+  border: 1px solid rgba(0, 210, 190, 0.34);
+  color: var(--teal-fl);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 800;
+}
+
+.fl-time-pill.empty {
+  background: var(--surface-3);
+  border-color: var(--line-subtle);
+  color: var(--text-muted);
+}
+
 .manual-row-controls {
   grid-column: 1 / -1;
   display: grid;

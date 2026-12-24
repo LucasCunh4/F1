@@ -4,7 +4,7 @@
 // estritamente em memória e descartadas logo após extrair o JSON estruturado.
 
 import { DRIVERS_2025 } from './grid-2025.mjs';
-import { GRID_SIZE, RACE_STATUSES } from './scoring.mjs';
+import { GRID_SIZE, RACE_STATUSES, normalizeFastestLapTime } from './scoring.mjs';
 
 export const MAX_VISION_IMAGES = 2;
 export const MAX_RAW_IMAGE_BYTES = 25 * 1024 * 1024; // Aceita foto original da câmera até 25 MB antes da compressão via canvas
@@ -322,7 +322,7 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
   const participantsByDriver = new Map(
     participants.map((p) => [p?.driverId || p?.driver_id, p])
   );
-  const fastestLapPointEnabled = options.fastestLapPointEnabled !== false;
+  const isSingleImage = imagePayloads.length === 1;
 
   const getLabelForDriver = (driverId) => {
     const human = participantsByDriver.get(driverId);
@@ -330,37 +330,35 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
     return driversById.get(driverId)?.name || driverId;
   };
 
-  // Detecta múltiplas voltas mais rápidas (apenas quando ponto extra de VR estiver ativo)
-  if (fastestLapPointEnabled) {
-    const fastestLapDrivers = mergedRows.filter((r) => r.fastestLap).map((r) => r.driverId);
-    if (fastestLapDrivers.length > 1) {
-      const names = fastestLapDrivers.map((id) => getLabelForDriver(id)).join(', ');
-      warnings.push({
-        type: 'MULTIPLE_FASTEST_LAPS',
-        severity: 'warning',
-        drivers: fastestLapDrivers,
-        message: `Mais de um piloto foi marcado com volta mais rápida (${names}). Mantenha apenas um.`
-      });
-    }
+  // Detecta múltiplas voltas mais rápidas marcadas nas imagens
+  const fastestLapDrivers = mergedRows.filter((r) => r.fastestLap).map((r) => r.driverId);
+  if (fastestLapDrivers.length > 1) {
+    const names = fastestLapDrivers.map((id) => getLabelForDriver(id)).join(', ');
+    warnings.push({
+      type: 'MULTIPLE_FASTEST_LAPS',
+      severity: 'warning',
+      drivers: fastestLapDrivers,
+      message: `Mais de um piloto foi marcado com volta mais rápida (${names}). Mantenha apenas um.`
+    });
   }
 
-  // Detecta posições faltantes no meio do grid (entre a menor e a maior posição reconhecida)
+  // Detecta posições faltantes no meio do grid (entre 1º e a maior posição efetivamente lida)
   const occupiedPositions = new Set([
     ...mergedRows.map((r) => r.position),
     ...unidentifiedByPosition.keys()
   ]);
   const sortedPositions = Array.from(occupiedPositions).sort((a, b) => a - b);
+  const maxExtractedPosition = sortedPositions.length > 0 ? sortedPositions[sortedPositions.length - 1] : 0;
   const missingMiddlePositions = [];
 
   if (sortedPositions.length >= 2) {
     const minPos = sortedPositions[0];
-    const maxPos = sortedPositions[sortedPositions.length - 1];
-    for (let pos = 1; pos <= maxPos; pos += 1) {
+    for (let pos = 1; pos <= maxExtractedPosition; pos += 1) {
       if (!occupiedPositions.has(pos)) {
         missingMiddlePositions.push(pos);
       }
     }
-    if (missingMiddlePositions.length > 0 && (minPos > 1 || missingMiddlePositions.some((p) => p < maxPos))) {
+    if (missingMiddlePositions.length > 0 && (minPos > 1 || missingMiddlePositions.some((p) => p < maxExtractedPosition))) {
       warnings.push({
         type: 'MISSING_POSITIONS',
         severity: 'warning',
@@ -368,15 +366,32 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
         message: `Posições faltantes na sequência extraída: ${missingMiddlePositions.map((p) => `${p}º`).join(', ')}. Confira se alguma linha ficou fora do enquadramento.`
       });
     }
+  } else if (sortedPositions.length === 1 && sortedPositions[0] > 1) {
+    for (let pos = 1; pos < sortedPositions[0]; pos += 1) {
+      missingMiddlePositions.push(pos);
+    }
+    warnings.push({
+      type: 'MISSING_POSITIONS',
+      severity: 'warning',
+      positions: missingMiddlePositions,
+      message: `Posições faltantes antes do ${sortedPositions[0]}º lugar: ${missingMiddlePositions.map((p) => `${p}º`).join(', ')}.`
+    });
   }
 
-  if (mergedRows.length > 0 && mergedRows.length < GRID_SIZE && missingMiddlePositions.length === 0) {
-    warnings.push({
-      type: 'INCOMPLETE_GRID',
-      severity: 'info',
-      extractedCount: mergedRows.length,
-      message: `Foram identificados ${mergedRows.length} de ${GRID_SIZE} pilotos nas fotos enviadas. As vagas restantes foram preenchidas na grade para revisão.`
-    });
+  // Em foto única, alerta se faltaram posições dentro do Top 10 pontuável (ex.: foto cortada antes do 10º)
+  if (isSingleImage && maxExtractedPosition > 0 && maxExtractedPosition < 10) {
+    const missingTop10 = [];
+    for (let pos = maxExtractedPosition + 1; pos <= 10; pos += 1) {
+      missingTop10.push(pos);
+    }
+    if (missingTop10.length > 0) {
+      warnings.push({
+        type: 'MISSING_TOP10_POSITIONS',
+        severity: 'warning',
+        positions: missingTop10,
+        message: `A foto única parou no ${maxExtractedPosition}º lugar. Revise as posições restantes do Top 10 (${missingTop10.map((p) => `${p}º`).join(', ')}).`
+      });
+    }
   }
 
   // Monta grade completa de 20 posições pronta para a conferência editável no frontend
@@ -405,6 +420,7 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
 
   const rowsByPos = new Map(mergedRows.map((r) => [r.position, r]));
   const conferenceGrid = [];
+  let autoFilledTailCount = 0;
 
   for (let pos = 1; pos <= GRID_SIZE; pos += 1) {
     const matched = rowsByPos.get(pos);
@@ -421,8 +437,9 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
         driverId: matched.driverId,
         qualifyingPosition: null,
         status: matched.status,
-        fastestLap: fastestLapPointEnabled ? matched.fastestLap : false,
+        fastestLap: matched.status === 'DSQ' ? false : matched.fastestLap,
         aiExtracted: true,
+        autoFilled: false,
         confidence: matched.confidence,
         rawText: matched.rawText,
         notes: matched.notes || '',
@@ -433,41 +450,112 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
     } else {
       const fallbackDriverId = remainingDrivers[remainingCursor] || drivers[pos - 1]?.id;
       remainingCursor += 1;
-      const posWarnings = warningsByPosition.get(pos) || [];
-      const defaultMsg = unid
-        ? `Não identificado na foto${unid.rawText ? ` (lido: "${unid.rawText}")` : ''} — selecione o piloto correto.`
-        : 'Posição não constava nas imagens — revise o piloto.';
-      const uniqueRowWarnings = Array.from(new Set(posWarnings.length ? posWarnings : [defaultMsg]));
 
-      conferenceGrid.push({
-        position: pos,
-        driverId: fallbackDriverId,
-        qualifyingPosition: null,
-        status: unid?.status || 'FINISHED',
-        fastestLap: fastestLapPointEnabled ? Boolean(unid?.fastestLap) : false,
-        aiExtracted: false,
-        confidence: unid?.confidence ?? 0,
-        rawText: unid?.rawText || '',
-        notes: unid?.notes || '',
-        deduplicated: false,
-        needsReview: true,
-        warningMessages: uniqueRowWarnings
-      });
+      const isSingleImageTailZeroPts = isSingleImage && !unid && pos > maxExtractedPosition && pos > 10;
+      if (isSingleImageTailZeroPts) {
+        autoFilledTailCount += 1;
+        conferenceGrid.push({
+          position: pos,
+          driverId: fallbackDriverId,
+          qualifyingPosition: null,
+          status: 'FINISHED',
+          fastestLap: false,
+          aiExtracted: false,
+          autoFilled: true,
+          confidence: 1,
+          rawText: '',
+          notes: '',
+          deduplicated: false,
+          needsReview: false,
+          warningMessages: []
+        });
+      } else {
+        const posWarnings = warningsByPosition.get(pos) || [];
+        const defaultMsg = unid
+          ? `Não identificado na foto${unid.rawText ? ` (lido: "${unid.rawText}")` : ''} — selecione o piloto correto.`
+          : 'Posição não constava nas imagens — revise o piloto.';
+        const uniqueRowWarnings = Array.from(new Set(posWarnings.length ? posWarnings : [defaultMsg]));
+
+        conferenceGrid.push({
+          position: pos,
+          driverId: fallbackDriverId,
+          qualifyingPosition: null,
+          status: unid?.status || 'FINISHED',
+          fastestLap: unid?.status === 'DSQ' ? false : Boolean(unid?.fastestLap),
+          aiExtracted: false,
+          autoFilled: Boolean(isSingleImage && !unid && pos > maxExtractedPosition),
+          confidence: unid?.confidence ?? 0,
+          rawText: unid?.rawText || '',
+          notes: unid?.notes || '',
+          deduplicated: false,
+          needsReview: true,
+          warningMessages: uniqueRowWarnings
+        });
+      }
     }
   }
 
-  // Garante no máximo 1 volta mais rápida marcada inicialmente na grade de conferência
-  if (fastestLapPointEnabled) {
-    let flAssigned = false;
-    for (const row of conferenceGrid) {
-      if (row.fastestLap) {
-        if (!flAssigned && row.status !== 'DSQ') {
-          flAssigned = true;
-        } else {
-          row.fastestLap = false;
-          row.needsReview = true;
-        }
+  // Aviso discreto informativo sobre preenchimento automático na regra de 1 imagem
+  if (isSingleImage && autoFilledTailCount > 0) {
+    warnings.push({
+      type: 'SINGLE_IMAGE_AUTOFILLED',
+      severity: 'info',
+      autoFilledCount: autoFilledTailCount,
+      message: `${autoFilledTailCount} piloto(s) fora da imagem preenchido(s) automaticamente como FINISHED (0 pts).`
+    });
+  } else if (!isSingleImage && mergedRows.length > 0 && mergedRows.length < GRID_SIZE && missingMiddlePositions.length === 0) {
+    warnings.push({
+      type: 'INCOMPLETE_GRID',
+      severity: 'info',
+      extractedCount: mergedRows.length,
+      message: `Foram identificados ${mergedRows.length} de ${GRID_SIZE} pilotos nas fotos enviadas. As vagas restantes foram preenchidas na grade para revisão.`
+    });
+  }
+
+  // Resolve piloto e tempo da volta mais rápida (sempre, independentemente do ponto extra estar ativo ou não)
+  let resolvedFastestLapDriverId = null;
+  for (const row of conferenceGrid) {
+    if (row.fastestLap) {
+      if (!resolvedFastestLapDriverId && row.status !== 'DSQ') {
+        resolvedFastestLapDriverId = row.driverId;
+      } else {
+        row.fastestLap = false;
+        row.needsReview = true;
       }
+    }
+  }
+
+  if (!resolvedFastestLapDriverId && options.detectedFastestLapDriverId) {
+    const candidateFlDriver = resolveDriverIdFromText(
+      options.detectedFastestLapDriverId,
+      drivers,
+      participants
+    );
+    if (candidateFlDriver) {
+      const targetRow = conferenceGrid.find((r) => r.driverId === candidateFlDriver && r.status !== 'DSQ');
+      if (targetRow) {
+        targetRow.fastestLap = true;
+        resolvedFastestLapDriverId = candidateFlDriver;
+      }
+    }
+  }
+
+  const resolvedFastestLapTime = normalizeFastestLapTime(options.detectedFastestLapTime);
+
+  if (options.checkFastestLapWarnings === true) {
+    if (!resolvedFastestLapDriverId) {
+      warnings.push({
+        type: 'FASTEST_LAP_MISSING',
+        severity: 'warning',
+        message: 'Volta mais rápida não identificada nas imagens — defina piloto e tempo manualmente abaixo.'
+      });
+    } else if (!resolvedFastestLapTime) {
+      warnings.push({
+        type: 'FASTEST_LAP_TIME_MISSING',
+        severity: 'warning',
+        driverId: resolvedFastestLapDriverId,
+        message: 'Tempo da volta mais rápida não identificado nas imagens — preencha manualmente abaixo.'
+      });
     }
   }
 
@@ -480,8 +568,11 @@ export function mergeVisionExtractions(imagePayloads, drivers = DRIVERS_2025, op
     missingMiddlePositions,
     conferenceGrid,
     extractedCount: mergedRows.length,
-    requiresHumanReview: warnings.length > 0 || mergedRows.length < GRID_SIZE,
-    completeGrid: mergedRows.length === GRID_SIZE && blockingWarnings.length === 0
+    autoFilledCount: autoFilledTailCount,
+    fastestLapDriverId: resolvedFastestLapDriverId,
+    fastestLapTime: resolvedFastestLapTime,
+    requiresHumanReview: blockingWarnings.length > 0 || (!isSingleImage && mergedRows.length < GRID_SIZE),
+    completeGrid: (mergedRows.length === GRID_SIZE || (isSingleImage && maxExtractedPosition >= 10)) && blockingWarnings.length === 0
   };
 }
 

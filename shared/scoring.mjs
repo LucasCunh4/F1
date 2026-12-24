@@ -28,6 +28,21 @@ export function createEmptyPositionCounts(maxPos = GRID_SIZE) {
   return counts;
 }
 
+export function normalizeFastestLapTime(raw) {
+  if (raw === null || raw === undefined) return null;
+  let cleaned = String(raw).trim();
+  if (!cleaned) return null;
+  const lowered = cleaned.toLowerCase();
+  if (lowered === 'null' || lowered === 'none' || lowered === 'n/a' || cleaned === '-' || cleaned === '—') {
+    return null;
+  }
+  cleaned = cleaned.replace(',', '.').replace(/\s+/g, '');
+  if (cleaned.length > 16) {
+    cleaned = cleaned.slice(0, 16);
+  }
+  return cleaned || null;
+}
+
 /**
  * Calcula a pontuação oficial de um piloto em uma Corrida Principal.
  * Regras:
@@ -35,7 +50,7 @@ export function createEmptyPositionCounts(maxPos = GRID_SIZE) {
  * - DNF / DSQ / DNS: 0 pontos base e 0 pontos extras.
  * - Volta mais rápida: +1 ponto adicional apenas se config.fastestLapPointEnabled !== false,
  *   status === 'FINISHED' e finishPosition entre 1 e 10.
- * - Registro estatístico da volta mais rápida: preservado quando a opção está ativa,
+ * - Registro estatístico da volta mais rápida (e tempo): preservado mesmo sem ponto extra,
  *   EXCETO em caso de DSQ (desclassificação invalida o registro da volta mais rápida).
  */
 export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG) {
@@ -63,6 +78,9 @@ export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG
   const rawFastestLap = Boolean(entry.fastestLap ?? entry.fastest_lap);
   // Em caso de DSQ, a volta mais rápida não é registrada nem para estatística individual.
   const recordedFastestLap = status === 'DSQ' ? false : rawFastestLap;
+  const fastestLapTime = recordedFastestLap
+    ? normalizeFastestLapTime(entry.fastestLapTime ?? entry.fastest_lap_time)
+    : null;
 
   const pointsTable = config?.racePoints || RACE_POINTS_TABLE;
   const maxFlPos = config?.fastestLapMaxPosition ?? FASTEST_LAP_MAX_POSITION;
@@ -84,6 +102,7 @@ export function calculateDriverRacePoints(entry, config = DEFAULT_SCORING_CONFIG
     status,
     basePoints,
     fastestLap: recordedFastestLap,
+    fastestLapTime,
     fastestLapPoints,
     totalPoints: basePoints + fastestLapPoints
   };
@@ -521,6 +540,7 @@ export function computeParticipantStatistics({
       raceDate: round.raceDate ?? round.race_date ?? result.date ?? null,
       circuitId: cId,
       circuitSlug: circuit?.slug || cId,
+      shortName: circuit?.shortName || circuit?.short_name || circuit?.grandPrix || circuit?.grand_prix || circuit?.name || 'Etapa',
       circuitName: circuit?.name || 'Circuito',
       grandPrix: circuit?.grandPrix || circuit?.grand_prix || circuit?.name || 'Etapa',
       country: circuit?.country || '',
@@ -530,6 +550,7 @@ export function computeParticipantStatistics({
       status: computed.status,
       basePoints: computed.basePoints,
       fastestLap: computed.fastestLap,
+      fastestLapTime: computed.fastestLapTime,
       fastestLapPoints: computed.fastestLapPoints,
       totalPoints: computed.totalPoints,
       cumulativePoints,
@@ -537,7 +558,23 @@ export function computeParticipantStatistics({
     });
   }
 
-  const overall = summarizeEntries(chronologicalHistory);
+  const buildFastestLapRecords = (list) => list
+    .filter((item) => item.fastestLap && item.status !== 'DSQ')
+    .map((item) => ({
+      roundId: item.roundId,
+      roundNumber: item.roundNumber,
+      raceDate: item.raceDate,
+      circuitId: item.circuitId,
+      shortName: item.shortName,
+      grandPrix: item.grandPrix,
+      flag: item.flag,
+      fastestLapTime: item.fastestLapTime || null
+    }));
+
+  const overall = {
+    ...summarizeEntries(chronologicalHistory),
+    fastestLapRecords: buildFastestLapRecords(chronologicalHistory)
+  };
 
   // Estatísticas agrupadas por circuito disputado ou cadastrado
   const entriesByCircuit = new Map();
@@ -553,11 +590,15 @@ export function computeParticipantStatistics({
     const circuit = circuitsMap.get(cId);
     circuitsSummary.push({
       circuitId: cId,
+      shortName: circuit?.shortName || circuit?.short_name || list[0]?.shortName || 'Etapa',
       circuitName: circuit?.name || list[0]?.circuitName || 'Circuito',
       grandPrix: circuit?.grandPrix || circuit?.grand_prix || list[0]?.grandPrix || 'Etapa',
       country: circuit?.country || list[0]?.country || '',
       flag: circuit?.flag || list[0]?.flag || '🏁',
-      stats: summarizeEntries(list),
+      stats: {
+        ...summarizeEntries(list),
+        fastestLapRecords: buildFastestLapRecords(list)
+      },
       history: list
     });
   }
@@ -568,11 +609,15 @@ export function computeParticipantStatistics({
     const filteredEntries = chronologicalHistory.filter((item) => item.circuitId === circuitId);
     selectedCircuitStats = {
       circuitId,
+      shortName: circuit?.shortName || circuit?.short_name || circuit?.grandPrix || circuit?.name || 'Circuito selecionado',
       circuitName: circuit?.name || 'Circuito selecionado',
       grandPrix: circuit?.grandPrix || circuit?.grand_prix || circuit?.name || 'Circuito',
       country: circuit?.country || '',
       flag: circuit?.flag || '🏁',
-      stats: summarizeEntries(filteredEntries),
+      stats: {
+        ...summarizeEntries(filteredEntries),
+        fastestLapRecords: buildFastestLapRecords(filteredEntries)
+      },
       history: filteredEntries
     };
   }
@@ -586,6 +631,7 @@ export function computeParticipantStatistics({
     },
     driver,
     overall,
+    fastestLapRecords: overall.fastestLapRecords,
     chronologicalHistory,
     evolutionSeries: chronologicalHistory.map((item) => ({
       roundNumber: item.roundNumber,

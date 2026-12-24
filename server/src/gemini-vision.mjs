@@ -38,6 +38,12 @@ const VISION_RESPONSE_SCHEMA = {
     detected_track_name: {
       type: 'STRING'
     },
+    fastest_lap_driver_id: {
+      type: 'STRING'
+    },
+    fastest_lap_time: {
+      type: 'STRING'
+    },
     general_notes: {
       type: 'STRING'
     },
@@ -80,7 +86,14 @@ const VISION_RESPONSE_SCHEMA = {
       }
     }
   },
-  required: ['detected_session_type', 'detected_round_id', 'detected_track_name', 'images']
+  required: [
+    'detected_session_type',
+    'detected_round_id',
+    'detected_track_name',
+    'fastest_lap_driver_id',
+    'fastest_lap_time',
+    'images'
+  ]
 };
 
 export function sanitizePureBase64(raw) {
@@ -180,7 +193,6 @@ function buildPromptText({
   rounds = [],
   roundInfo = null,
   participants = [],
-  fastestLapPointEnabled = true,
   imageCount
 }) {
   const driversById = new Map(DRIVERS_2025.map((d) => [d.id, d]));
@@ -230,10 +242,6 @@ function buildPromptText({
       ].join('\n')
     : '';
 
-  const fastestLapRule = fastestLapPointEnabled
-    ? '- `fastest_lap`: true apenas na linha com ícone/destaque roxo de melhor volta; false nas demais.'
-    : '- `fastest_lap`: SEMPRE false em todas as linhas (este campeonato não usa ponto extra de volta mais rápida).';
-
   return [
     `Extraia o resultado de CORRIDA (RACE) do jogo F1 25 em JSON. Fotos: ${imageCount}.`,
     calendarSection,
@@ -245,10 +253,10 @@ function buildPromptText({
     '- Copie o texto bruto lido no canto superior esquerdo em `detected_track_name` (ou "" se não aparecer).',
     '- Preencha `detected_round_id` com o `round_id` exato da lista de ETAPAS acima que corresponde à pista e ao sentido (normal vs invertida/reverse). Se houver mais de uma etapa na mesma pista, prefira a marcada como ABERTA. Se não conseguir identificar com segurança, retorne `detected_round_id: ""`.',
     '- `detected_session_type`: "RACE" (ou "UNKNOWN" se a foto não for de resultados).',
-    '- Retorne em `images` cada foto separada (`image_index`: 1 ou 2).',
+    '- Retorne em `images` cada foto separada (`image_index`: 1 ou 2), incluindo SOMENTE as linhas realmente visíveis na(s) imagem(ns) (NUNCA invente pilotos fora da captura).',
     '- Respeite primeiro os nomes exatos dos JOGADORES HUMANOS acima; para os demais, associe sobrenomes ou abreviações ao `driver_id` de IA correspondente. Se aparecer gamertag desconhecida, deduza pela equipe caso o companheiro já esteja na tabela (confidence ~0.78); se ilegível/ambíguo, use `driver_id: ""`, copie o texto em `raw_driver_text` e indique `team_hint`/`notes`.',
     '- `status`: "FINISHED" (tempo/+volta), "DNF" (DNF/RET/NC), "DSQ" (DSQ/DQ) ou "DNS".',
-    fastestLapRule,
+    '- VOLTA MAIS RÁPIDA (SEMPRE EXTRAR SE VISÍVEL): Identifique o piloto com ícone/destaque roxo ou painel de Melhor Volta / Fastest Lap e o TEMPO EXATO dessa volta (formato ex.: "1:18.432"). Marque `fastest_lap: true` na linha correspondente, preencha `fastest_lap_driver_id` com o `driver_id` e `fastest_lap_time` com o tempo exato. Se o piloto ou o tempo não estiver visível/legível, retorne "" (NUNCA invente um tempo).',
     '- Se ilegível, `is_readable: false` e motivo curto em `image_notes`.'
   ].filter(Boolean).join('\n');
 }
@@ -597,7 +605,10 @@ export async function processResultImagesWithGemini({
   const extractedImages = Array.isArray(structured?.images) ? structured.images : [];
   const merged = mergeVisionExtractions(extractedImages, DRIVERS_2025, {
     participants,
-    fastestLapPointEnabled: fastestLapPointEnabled !== false
+    fastestLapPointEnabled: fastestLapPointEnabled !== false,
+    detectedFastestLapDriverId: structured?.fastest_lap_driver_id || '',
+    detectedFastestLapTime: structured?.fastest_lap_time || '',
+    checkFastestLapWarnings: true
   });
 
   const totalEntriesFound = extractedImages.reduce(
@@ -646,13 +657,16 @@ export async function processResultImagesWithGemini({
     detectedSessionType: structured?.detected_session_type || 'RACE',
     detectedRoundId: resolvedTrack.detectedRoundId,
     detectedTrackName: resolvedTrack.detectedTrackName,
+    fastestLapDriverId: merged.fastestLapDriverId,
+    fastestLapTime: merged.fastestLapTime,
+    autoFilledCount: merged.autoFilledCount,
     generalNotes: structured?.general_notes || '',
     imagesProcessed: images.length,
     imagesDiscardedImmediately: true,
     persistedInDatabase: false,
     extractedCount: merged.extractedCount,
     completeGrid: merged.completeGrid,
-    requiresHumanReview: merged.requiresHumanReview || merged.warnings.length > 0,
+    requiresHumanReview: merged.requiresHumanReview,
     warnings: merged.warnings,
     rows: merged.rows,
     conferenceGrid: merged.conferenceGrid

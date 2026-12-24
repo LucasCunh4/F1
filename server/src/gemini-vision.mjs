@@ -1,6 +1,7 @@
 // Integração oficial com a API REST do Gemini Vision (generateContent) em memória.
-// Otimizado para baixa latência (thinkingBudget: 0 na família 2.5, timeout individual
-// de 20s por modelo com orçamento total de 50s e descarte imediato das imagens em memória).
+// Otimizado para baixa latência (timeout individual de 20s por modelo, orçamento total
+// de 50s, retry automático sem thinkingConfig em HTTP 400, descoberta automática de
+// modelos flash com cache em memória em caso de 404 e descarte imediato das imagens).
 
 import { DRIVERS_2025, TEAMS_BY_ID } from '../../shared/grid-2025.mjs';
 import {
@@ -11,17 +12,32 @@ import {
 } from '../../shared/vision-contract.mjs';
 import { AppError } from './protocol.mjs';
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
-// Ordem exata sem gemini-flash-latest para não repetir o mesmo modelo
-const FALLBACK_FLASH_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash'
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const FALLBACK_FLASH_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest'
 ];
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PER_ATTEMPT_TIMEOUT_MS = 20000; // 20s por tentativa individual
 const TOTAL_BUDGET_MS = 50000; // Orçamento total máximo de 50s somando fallbacks
+const DISCOVERY_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos em memória no Worker
+
+// Cache leve em memória no isolate do Worker (evita consultas repetidas a /v1beta/models)
+const discoveredModelsCache = {
+  models: [],
+  expiresAt: 0
+};
+
+// Memoriza modelos que rejeitam thinkingBudget: 0 com HTTP 400 para evitar retry extra
+const modelsRejectingThinkingBudgetZero = new Set();
+
+export function clearGeminiVisionRuntimeCaches() {
+  discoveredModelsCache.models = [];
+  discoveredModelsCache.expiresAt = 0;
+  modelsRejectingThinkingBudgetZero.clear();
+}
 
 // Schema estritamente compatível com a API REST v1beta do Gemini:
 // Apenas type, properties, items, enum e required.
@@ -126,21 +142,36 @@ function normalizeModelId(rawModel) {
     .trim();
 }
 
-export function isGemini25Family(modelId) {
-  return /^gemini-2\.5(?:-|$)/i.test(normalizeModelId(modelId));
+export function shouldAttemptZeroThinkingBudget(modelId) {
+  const normalized = normalizeModelId(modelId).toLowerCase();
+  if (!normalized || modelsRejectingThinkingBudgetZero.has(normalized)) {
+    return false;
+  }
+  // Modelos 2.5+, 3.x+ e aliases flash-latest podem ativar thinking por padrão;
+  // se algum modelo rejeitar thinkingBudget: 0 com HTTP 400, fazemos retry automático sem thinkingConfig.
+  if (/^gemini-(?:2\.5|[3-9](?:\.\d+)?)(?:-|$)/i.test(normalized)) {
+    return true;
+  }
+  return normalized === 'gemini-flash-latest' || normalized === 'gemini-flash-lite-latest';
 }
 
-export function buildGenerationConfigForModel(modelId) {
+export function buildGenerationConfigForModel(modelId, { disableThinking = true } = {}) {
   const config = {
     temperature: 0.1,
     responseMimeType: 'application/json',
     responseSchema: VISION_RESPONSE_SCHEMA
   };
-  // Desativa thinking SOMENTE em modelos da família 2.5 (modelos 2.0 rejeitam thinkingConfig com HTTP 400)
-  if (isGemini25Family(modelId)) {
+  if (disableThinking && shouldAttemptZeroThinkingBudget(modelId)) {
     config.thinkingConfig = { thinkingBudget: 0 };
   }
   return config;
+}
+
+function isThinkingConfigRejection(httpStatus, upstreamMsg) {
+  if (httpStatus !== 400) return false;
+  return /thinking|thinking_?budget|thinking_?config|thinking_?level|budget\s*0/i.test(
+    String(upstreamMsg || '')
+  );
 }
 
 function summarizeUpstreamErrorBody(rawBodyText) {
@@ -158,23 +189,53 @@ function summarizeUpstreamErrorBody(rawBodyText) {
   return raw.replace(/\s+/g, ' ').slice(0, 160);
 }
 
+function scoreDiscoveredFlashModel(modelId) {
+  const id = normalizeModelId(modelId).toLowerCase();
+  const verMatch = id.match(/^gemini-(\d+)(?:\.(\d+))?/);
+  const major = verMatch ? Number(verMatch[1]) : 0;
+  const minor = verMatch && verMatch[2] ? Number(verMatch[2]) : 0;
+  const versionScore = major * 100 + minor * 10;
+  const isLite = id.includes('flash-lite') ? 4 : 0;
+  const isStable = !/(preview|exp|experimental|001|002)/.test(id) ? 3 : 0;
+  const isAliasLatest = id.endsWith('-latest') ? 1 : 0;
+  return versionScore * 10 + isLite + isStable + isAliasLatest;
+}
+
 async function discoverActiveFlashModels(apiKey, timeoutMs = 5000) {
+  const now = Date.now();
+  if (discoveredModelsCache.models.length > 0 && now < discoveredModelsCache.expiresAt) {
+    return [...discoveredModelsCache.models];
+  }
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1500, timeoutMs));
   try {
-    const res = await fetch(`${GEMINI_API_BASE}?pageSize=100`, {
-      method: 'GET',
-      signal: ctrl.signal,
-      headers: {
-        'x-goog-api-key': apiKey
+    const res = await fetch(
+      `${GEMINI_API_BASE}?key=${encodeURIComponent(apiKey)}&pageSize=100`,
+      {
+        method: 'GET',
+        signal: ctrl.signal
       }
-    });
+    );
     if (!res.ok) return [];
     const data = await res.json();
     const models = Array.isArray(data?.models) ? data.models : [];
-    const excludedTokens = ['tts', 'audio', 'imagen', 'image-generation', 'embedding', 'veo', 'aqa', 'bisheng', 'thinking-exp', 'flash-latest'];
+    const excludedTokens = [
+      'tts',
+      'audio',
+      'imagen',
+      'image-generation',
+      'embedding',
+      'veo',
+      'aqa',
+      'bisheng',
+      'live',
+      'robotics',
+      'computer-use',
+      'customtools'
+    ];
 
-    return models
+    const filtered = models
       .filter((m) => {
         const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
         if (!methods.includes('generateContent')) return false;
@@ -183,7 +244,15 @@ async function discoverActiveFlashModels(apiKey, timeoutMs = 5000) {
         return !excludedTokens.some((tok) => id.includes(tok));
       })
       .map((m) => normalizeModelId(m.name))
-      .slice(0, 3);
+      .sort((a, b) => scoreDiscoveredFlashModel(b) - scoreDiscoveredFlashModel(a))
+      .slice(0, 5);
+
+    if (filtered.length > 0) {
+      discoveredModelsCache.models = filtered;
+      discoveredModelsCache.expiresAt = Date.now() + DISCOVERY_CACHE_TTL_MS;
+    }
+
+    return filtered;
   } catch {
     return [];
   } finally {
@@ -394,7 +463,7 @@ export async function processResultImagesWithGemini({
 
   const candidateModels = [configuredModel];
   for (const fb of FALLBACK_FLASH_MODELS) {
-    if (fb !== 'gemini-flash-latest' && !candidateModels.includes(fb)) {
+    if (!candidateModels.includes(fb)) {
       candidateModels.push(fb);
     }
   }
@@ -403,6 +472,7 @@ export async function processResultImagesWithGemini({
   const attemptedModels = [];
   const attemptDiagnostics = [];
   let dynamicDiscoveryDone = false;
+  let sawModelNotFound = false;
   let structured = null;
   let usedModel = configuredModel;
   let lastHttpStatus = null;
@@ -420,128 +490,161 @@ export async function processResultImagesWithGemini({
       attemptedModels.push(currentModel);
       usedModel = currentModel;
 
-      const attemptLimitMs = Math.min(perAttemptTimeoutMs, remainingBudget);
-      const attemptController = new AbortController();
-      const attemptTimer = setTimeout(() => attemptController.abort(), attemptLimitMs);
+      let disableThinking = shouldAttemptZeroThinkingBudget(currentModel);
+      let retriedWithoutThinking = false;
 
-      const attemptPayload = {
-        contents: [
-          {
-            role: 'user',
-            parts
+      while (true) {
+        const currentRemainingBudget = totalBudgetMs - (Date.now() - startedAt);
+        if (currentRemainingBudget < 2500) {
+          attemptDiagnostics.push(`orçamento total (${Math.round(totalBudgetMs / 1000)}s) esgotado`);
+          break;
+        }
+
+        const attemptLimitMs = Math.min(perAttemptTimeoutMs, currentRemainingBudget);
+        const attemptController = new AbortController();
+        const attemptTimer = setTimeout(() => attemptController.abort(), attemptLimitMs);
+        const generationConfig = buildGenerationConfigForModel(currentModel, { disableThinking });
+        const sentThinkingConfig = Boolean(generationConfig.thinkingConfig);
+
+        const attemptPayload = {
+          contents: [
+            {
+              role: 'user',
+              parts
+            }
+          ],
+          generationConfig
+        };
+
+        try {
+          const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(currentModel)}:generateContent`;
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            signal: attemptController.signal,
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey
+            },
+            body: JSON.stringify(attemptPayload)
+          });
+
+          lastHttpStatus = response.status;
+
+          if (response.ok) {
+            const responseJson = await response.json();
+            try {
+              structured = extractStructuredGeminiResponse(responseJson, currentModel);
+              break;
+            } catch (parseErr) {
+              const parseReason = parseErr?.upstreamMessage || parseErr?.message || 'falha parse JSON';
+              console.error('[GeminiVision] Falha ao extrair JSON estruturado do modelo', {
+                model: currentModel,
+                reason: parseReason
+              });
+              attemptDiagnostics.push(`${currentModel}: ${parseReason}`);
+              if (parseErr instanceof AppError && parseErr.code === 'VISION_UNREADABLE' && idx === candidateModels.length - 1) {
+                throw new AppError(parseErr.code, parseErr.message, parseErr.status, {
+                  upstreamStatus: 200,
+                  model: currentModel,
+                  upstreamMessage: attemptDiagnostics.join(' | '),
+                  attemptedModels
+                });
+              }
+              break;
+            }
           }
-        ],
-        generationConfig: buildGenerationConfigForModel(currentModel)
-      };
 
-      try {
-        const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(currentModel)}:generateContent`;
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          signal: attemptController.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': apiKey
-          },
-          body: JSON.stringify(attemptPayload)
-        });
+          const rawErrorText = await response.text();
+          const shortUpstreamMsg = summarizeUpstreamErrorBody(rawErrorText);
 
-        lastHttpStatus = response.status;
-
-        if (response.ok) {
-          const responseJson = await response.json();
-          try {
-            structured = extractStructuredGeminiResponse(responseJson, currentModel);
-            break;
-          } catch (parseErr) {
-            const parseReason = parseErr?.upstreamMessage || parseErr?.message || 'falha parse JSON';
-            console.error('[GeminiVision] Falha ao extrair JSON estruturado do modelo', {
+          // Compatibilidade com modelos 3.x+: se HTTP 400 rejeitar thinkingBudget/thinkingConfig,
+          // repete imediatamente no mesmo modelo sem thinkingConfig antes de passar para fallback.
+          if (sentThinkingConfig && !retriedWithoutThinking && isThinkingConfigRejection(response.status, shortUpstreamMsg)) {
+            modelsRejectingThinkingBudgetZero.add(normalizeModelId(currentModel).toLowerCase());
+            disableThinking = false;
+            retriedWithoutThinking = true;
+            console.warn('[GeminiVision] Modelo rejeitou thinkingConfig com HTTP 400; repetindo sem thinkingConfig', {
               model: currentModel,
-              reason: parseReason
+              upstreamMessage: shortUpstreamMsg
             });
-            attemptDiagnostics.push(`${currentModel}: ${parseReason}`);
-            // Se a imagem foi bloqueada ou resposta vazia explícita de leitura, não precisa repetir se não houver outro modelo
-            if (parseErr instanceof AppError && parseErr.code === 'VISION_UNREADABLE' && idx === candidateModels.length - 1) {
-              throw new AppError(parseErr.code, parseErr.message, parseErr.status, {
-                upstreamStatus: 200,
+            continue;
+          }
+
+          console.error('[GeminiVision] Erro HTTP na tentativa generateContent', {
+            model: currentModel,
+            upstreamStatus: response.status,
+            thinkingDisabled: sentThinkingConfig,
+            upstreamMessage: shortUpstreamMsg
+          });
+
+          attemptDiagnostics.push(`${currentModel}: HTTP ${response.status} ${shortUpstreamMsg}`);
+
+          // Erros de autenticação/chave inválida são fatais para todos os modelos — interrompe imediatamente
+          if (response.status === 401 || response.status === 403) {
+            throw new AppError(
+              'VISION_AUTH_ERROR',
+              'A API Gemini recusou a chave ou permissão do projeto (verifique GEMINI_API_KEY e restrições da chave).',
+              502,
+              {
+                upstreamStatus: response.status,
                 model: currentModel,
                 upstreamMessage: attemptDiagnostics.join(' | '),
                 attemptedModels
-              });
-            }
-            continue;
-          }
-        }
-
-        const rawErrorText = await response.text();
-        const shortUpstreamMsg = summarizeUpstreamErrorBody(rawErrorText);
-
-        console.error('[GeminiVision] Erro HTTP na tentativa generateContent', {
-          model: currentModel,
-          upstreamStatus: response.status,
-          thinkingDisabled: isGemini25Family(currentModel),
-          upstreamMessage: shortUpstreamMsg
-        });
-
-        attemptDiagnostics.push(`${currentModel}: HTTP ${response.status} ${shortUpstreamMsg}`);
-
-        // Erros de autenticação/chave inválida são fatais para todos os modelos — interrompe imediatamente
-        if (response.status === 401 || response.status === 403) {
-          throw new AppError(
-            'VISION_AUTH_ERROR',
-            'A API Gemini recusou a chave ou permissão do projeto (verifique GEMINI_API_KEY e restrições da chave).',
-            502,
-            {
-              upstreamStatus: response.status,
-              model: currentModel,
-              upstreamMessage: attemptDiagnostics.join(' | '),
-              attemptedModels
-            }
-          );
-        }
-
-        const isModelNotFound =
-          response.status === 404 ||
-          (response.status === 400 && /not found|not supported for generateContent|model.*does not exist/i.test(shortUpstreamMsg));
-
-        if (isModelNotFound && !dynamicDiscoveryDone) {
-          dynamicDiscoveryDone = true;
-          const leftForDiscovery = Math.min(5000, totalBudgetMs - (Date.now() - startedAt));
-          if (leftForDiscovery > 1500) {
-            const discovered = await discoverActiveFlashModels(apiKey, leftForDiscovery);
-            for (const dm of discovered) {
-              if (!candidateModels.includes(dm)) {
-                candidateModels.push(dm);
               }
+            );
+          }
+
+          const isModelNotFound =
+            response.status === 404 ||
+            (response.status === 400 && /not found|not supported for generateContent|model.*does not exist/i.test(shortUpstreamMsg));
+
+          if (isModelNotFound) {
+            sawModelNotFound = true;
+          }
+
+          break;
+        } catch (attemptErr) {
+          if (attemptErr instanceof AppError) {
+            throw attemptErr;
+          }
+          if (attemptErr?.name === 'AbortError') {
+            const secs = Math.round(attemptLimitMs / 1000);
+            console.error('[GeminiVision] Timeout individual no modelo, avançando para fallback', {
+              model: currentModel,
+              timeoutSeconds: secs
+            });
+            lastHttpStatus = 504;
+            attemptDiagnostics.push(`${currentModel}: timeout ${secs}s`);
+            break;
+          }
+          const netMsg = attemptErr?.message || 'falha fetch';
+          console.error('[GeminiVision] Erro de rede na tentativa', {
+            model: currentModel,
+            error: netMsg
+          });
+          attemptDiagnostics.push(`${currentModel}: rede (${netMsg})`);
+          break;
+        } finally {
+          clearTimeout(attemptTimer);
+        }
+      }
+
+      if (structured) {
+        break;
+      }
+
+      // Se esgotou a lista fixa após 404, descobre modelos flash ativos automaticamente (com cache em memória)
+      if (sawModelNotFound && !dynamicDiscoveryDone && idx === candidateModels.length - 1) {
+        dynamicDiscoveryDone = true;
+        const leftForDiscovery = Math.min(5000, totalBudgetMs - (Date.now() - startedAt));
+        if (leftForDiscovery > 1500) {
+          const discovered = await discoverActiveFlashModels(apiKey, leftForDiscovery);
+          for (const dm of discovered) {
+            if (!candidateModels.includes(dm)) {
+              candidateModels.push(dm);
             }
           }
         }
-
-        // Continua automaticamente para o próximo fallback (404, 429 por modelo, 500/503 ou 400 específico do modelo)
-        continue;
-      } catch (attemptErr) {
-        if (attemptErr instanceof AppError) {
-          throw attemptErr;
-        }
-        if (attemptErr?.name === 'AbortError') {
-          const secs = Math.round(attemptLimitMs / 1000);
-          console.error('[GeminiVision] Timeout individual no modelo, avançando para fallback', {
-            model: currentModel,
-            timeoutSeconds: secs
-          });
-          lastHttpStatus = 504;
-          attemptDiagnostics.push(`${currentModel}: timeout ${secs}s`);
-          continue;
-        }
-        const netMsg = attemptErr?.message || 'falha fetch';
-        console.error('[GeminiVision] Erro de rede na tentativa', {
-          model: currentModel,
-          error: netMsg
-        });
-        attemptDiagnostics.push(`${currentModel}: rede (${netMsg})`);
-        continue;
-      } finally {
-        clearTimeout(attemptTimer);
       }
     }
 

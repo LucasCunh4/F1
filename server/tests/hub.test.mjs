@@ -264,113 +264,100 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.ok(broadcasts.length >= 3);
 });
 
-test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0, fallback ordenado, detecção de pista e prompt sem piloto substituído', async () => {
+test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig em HTTP 400 e descoberta automática em 404 com cache', async () => {
   const {
+    DEFAULT_GEMINI_MODEL,
+    FALLBACK_FLASH_MODELS,
     processResultImagesWithGemini,
     sanitizePureBase64,
-    buildGenerationConfigForModel
+    buildGenerationConfigForModel,
+    clearGeminiVisionRuntimeCaches
   } = await import('../src/gemini-vision.mjs');
   const { formatError } = await import('../src/protocol.mjs');
+
+  clearGeminiVisionRuntimeCaches();
+
+  assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-3.5-flash-lite');
+  assert.deepEqual(FALLBACK_FLASH_MODELS, [
+    'gemini-3.5-flash-lite',
+    'gemini-flash-latest',
+    'gemini-flash-lite-latest'
+  ]);
 
   assert.equal(
     sanitizePureBase64('  data:image/jpeg;base64, QUJD\r\nREVG  '),
     'QUJDREVG'
   );
 
-  // thinkingConfig presente apenas na família 2.5
-  assert.deepEqual(buildGenerationConfigForModel('gemini-2.5-flash').thinkingConfig, { thinkingBudget: 0 });
-  assert.deepEqual(buildGenerationConfigForModel('gemini-2.5-flash-lite').thinkingConfig, { thinkingBudget: 0 });
-  assert.equal('thinkingConfig' in buildGenerationConfigForModel('gemini-2.0-flash'), false);
+  assert.deepEqual(buildGenerationConfigForModel('gemini-3.5-flash-lite').thinkingConfig, { thinkingBudget: 0 });
+  assert.equal('thinkingConfig' in buildGenerationConfigForModel('gemini-3.5-flash-lite', { disableThinking: false }), false);
 
   await assert.rejects(
     () => processResultImagesWithGemini({ env: { GEMINI_API_KEY: '   ' }, captureScope: 'RACE', images: [] }),
     (err) => err.code === 'GEMINI_KEY_MISSING'
   );
 
+  const sampleStructuredResponse = {
+    candidates: [{
+      finishReason: 'STOP',
+      content: {
+        parts: [{
+          text: JSON.stringify({
+            detected_session_type: 'RACE',
+            detected_round_id: 'rnd-2',
+            detected_track_name: 'Áustria Invertida',
+            fastest_lap_driver_id: 'gabriel-bortoleto',
+            fastest_lap_time: '1:06.912',
+            general_notes: 'Reflexo leve',
+            images: [
+              {
+                image_index: 1,
+                is_readable: true,
+                entries: [
+                  { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, best_lap_time: '1:06.912', confidence: 0.96 },
+                  { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.95 }
+                ]
+              },
+              {
+                image_index: 2,
+                is_readable: true,
+                entries: [
+                  { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.93 },
+                  { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, best_lap_time: '', confidence: 0.4, notes: 'Nome borrado' }
+                ]
+              }
+            ]
+          })
+        }]
+      }
+    }]
+  };
+
   const originalFetch = globalThis.fetch;
   try {
-    const calledModels = [];
+    // 1) Retry automático no MESMO modelo quando HTTP 400 rejeita thinkingConfig/thinkingBudget
+    let thinkingRetryCalls = 0;
     let capturedPrompt = '';
     globalThis.fetch = async (url, init) => {
       assert.equal(init.headers['x-goog-api-key'], 'test-secret-key');
       const urlStr = String(url);
-
-      if (urlStr.includes('/v1beta/models?')) {
-        return new Response(JSON.stringify({ models: [] }), { status: 200 });
-      }
-
+      assert.ok(urlStr.includes('gemini-3.5-flash-lite:generateContent'));
       const parsedReq = JSON.parse(init.body);
       capturedPrompt = parsedReq.contents[0].parts[0].text;
       const sentInline = parsedReq.contents[0].parts[2].inlineData.data;
       assert.equal(sentInline.includes('data:'), false);
       assert.equal(/\s/.test(sentInline), false);
 
-      // 1ª tentativa: gemini-2.5-flash (deve enviar thinkingBudget: 0) -> simula timeout rápido
-      if (urlStr.includes('gemini-2.5-flash:generateContent')) {
-        calledModels.push('gemini-2.5-flash');
-        assert.deepEqual(parsedReq.generationConfig.thinkingConfig, { thinkingBudget: 0 });
-        return new Promise((_resolve, reject) => {
-          init.signal.addEventListener('abort', () => {
-            const abortErr = new Error('Aborted');
-            abortErr.name = 'AbortError';
-            reject(abortErr);
-          });
-        });
-      }
-
-      // 2ª tentativa: gemini-2.5-flash-lite (deve enviar thinkingBudget: 0) -> simula 404
-      if (urlStr.includes('gemini-2.5-flash-lite:generateContent')) {
-        calledModels.push('gemini-2.5-flash-lite');
+      thinkingRetryCalls += 1;
+      if (thinkingRetryCalls === 1) {
         assert.deepEqual(parsedReq.generationConfig.thinkingConfig, { thinkingBudget: 0 });
         return new Response(
-          JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'model not found' } }),
-          { status: 404 }
+          JSON.stringify({ error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Budget 0 is not supported by thinkingConfig on this model' } }),
+          { status: 400 }
         );
       }
-
-      // 3ª tentativa: gemini-2.0-flash (NÃO deve enviar thinkingConfig) -> sucesso
-      if (urlStr.includes('gemini-2.0-flash:generateContent')) {
-        calledModels.push('gemini-2.0-flash');
-        assert.equal('thinkingConfig' in parsedReq.generationConfig, false);
-        const fakeResponse = {
-          candidates: [{
-            finishReason: 'STOP',
-            content: {
-              parts: [{
-                text: JSON.stringify({
-                  detected_session_type: 'RACE',
-                  detected_round_id: 'rnd-2',
-                  detected_track_name: 'Áustria Invertida',
-                  fastest_lap_driver_id: 'gabriel-bortoleto',
-                  fastest_lap_time: '1:06.912',
-                  general_notes: 'Reflexo leve',
-                  images: [
-                    {
-                      image_index: 1,
-                      is_readable: true,
-                      entries: [
-                        { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, best_lap_time: '1:06.912', confidence: 0.96 },
-                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.95 }
-                      ]
-                    },
-                    {
-                      image_index: 2,
-                      is_readable: true,
-                      entries: [
-                        { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.93 },
-                        { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, best_lap_time: '', confidence: 0.4, notes: 'Nome borrado' }
-                      ]
-                    }
-                  ]
-                })
-              }]
-            }
-          }]
-        };
-        return new Response(JSON.stringify(fakeResponse), { status: 200 });
-      }
-
-      throw new Error(`Modelo inesperado na cadeia de fallback: ${urlStr}`);
+      assert.equal('thinkingConfig' in parsedReq.generationConfig, false);
+      return new Response(JSON.stringify(sampleStructuredResponse), { status: 200 });
     };
 
     const images = [
@@ -388,18 +375,18 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
       participants: [{ name: 'Lucas', driverId: 'gabriel-bortoleto' }],
       fastestLapPointEnabled: true,
       images,
-      perAttemptTimeoutMs: 60,
+      perAttemptTimeoutMs: 200,
       totalBudgetMs: 10000
     });
 
+    assert.equal(thinkingRetryCalls, 2);
+    assert.equal(out.model, 'gemini-3.5-flash-lite');
     assert.equal(capturedPrompt.includes('Gabriel Bortoleto'), false);
     assert.equal(capturedPrompt.includes('Lucas'), true);
     assert.equal(out.detectedRoundId, 'rnd-2');
     assert.equal(out.detectedTrackName, 'Áustria Invertida');
     assert.equal(out.fastestLapDriverId, 'gabriel-bortoleto');
     assert.equal(out.fastestLapTime, '1:06.912');
-    assert.deepEqual(calledModels, ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']);
-    assert.equal(out.model, 'gemini-2.0-flash');
     assert.equal(images[0].base64Data, '');
     assert.equal(images[1].base64Data, '');
     assert.equal(out.conferenceGrid.length, 20);
@@ -409,12 +396,64 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
     assert.equal(out.conferenceGrid[1].bestLapTime, null);
     assert.equal(out.conferenceGrid[1].deduplicated, true);
 
-    // Testa diagnóstico consolidado por modelo quando todos falham
+    // 2) Descoberta automática em GET /v1beta/models?key=... quando lista fixa retorna 404 (com cache em memória)
+    clearGeminiVisionRuntimeCaches();
+    let discoveryCalls = 0;
+    const calledModels = [];
     globalThis.fetch = async (url) => {
-      if (String(url).includes('gemini-2.5-flash:generateContent')) {
-        return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'quota 2.5' } }), { status: 429 });
+      const urlStr = String(url);
+      if (urlStr.includes('/v1beta/models?key=test-secret-key')) {
+        discoveryCalls += 1;
+        return new Response(JSON.stringify({
+          models: [
+            { name: 'models/gemini-3.0-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-4.0-flash-lite', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-4.0-flash-tts', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-4.0-pro', supportedGenerationMethods: ['generateContent'] }
+          ]
+        }), { status: 200 });
       }
-      if (String(url).includes('gemini-2.5-flash-lite:generateContent')) {
+      if (urlStr.includes('gemini-4.0-flash-lite:generateContent')) {
+        calledModels.push('gemini-4.0-flash-lite');
+        return new Response(JSON.stringify(sampleStructuredResponse), { status: 200 });
+      }
+      const m = urlStr.match(/\/models\/([^:]+):generateContent/);
+      if (m) calledModels.push(decodeURIComponent(m[1]));
+      return new Response(
+        JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'model not found' } }),
+        { status: 404 }
+      );
+    };
+
+    const discoveredOut = await processResultImagesWithGemini({
+      env: { GEMINI_API_KEY: 'test-secret-key' },
+      captureScope: 'RACE',
+      images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
+    });
+    assert.equal(discoveryCalls, 1);
+    assert.equal(discoveredOut.model, 'gemini-4.0-flash-lite');
+    assert.deepEqual(calledModels, [
+      'gemini-3.5-flash-lite',
+      'gemini-flash-latest',
+      'gemini-flash-lite-latest',
+      'gemini-4.0-flash-lite'
+    ]);
+
+    // Segunda chamada usa cache em memória sem refazer GET /v1beta/models
+    await processResultImagesWithGemini({
+      env: { GEMINI_API_KEY: 'test-secret-key' },
+      captureScope: 'RACE',
+      images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
+    });
+    assert.equal(discoveryCalls, 1);
+
+    // 3) Diagnóstico consolidado por modelo quando todos falham
+    clearGeminiVisionRuntimeCaches();
+    globalThis.fetch = async (url) => {
+      if (String(url).includes('gemini-3.5-flash-lite:generateContent')) {
+        return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'quota 3.5' } }), { status: 429 });
+      }
+      if (String(url).includes('gemini-flash-latest:generateContent')) {
         return new Response(JSON.stringify({ error: { status: 'UNAVAILABLE', message: 'overloaded' } }), { status: 503 });
       }
       return new Response(JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'bad image' } }), { status: 400 });
@@ -428,13 +467,14 @@ test('Gemini Vision: thinkingBudget 0 na família 2.5, sem thinkingConfig no 2.0
       }),
       (err) => {
         const formatted = formatError(err);
-        assert.ok(formatted.upstreamMessage.includes('gemini-2.5-flash: HTTP 429'));
-        assert.ok(formatted.upstreamMessage.includes('gemini-2.5-flash-lite: HTTP 503'));
-        assert.ok(formatted.upstreamMessage.includes('gemini-2.0-flash: HTTP 400'));
+        assert.ok(formatted.upstreamMessage.includes('gemini-3.5-flash-lite: HTTP 429'));
+        assert.ok(formatted.upstreamMessage.includes('gemini-flash-latest: HTTP 503'));
+        assert.ok(formatted.upstreamMessage.includes('gemini-flash-lite-latest: HTTP 400'));
         return true;
       }
     );
   } finally {
     globalThis.fetch = originalFetch;
+    clearGeminiVisionRuntimeCaches();
   }
 });

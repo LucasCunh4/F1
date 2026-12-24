@@ -272,6 +272,89 @@ button:disabled {
   flex-wrap: wrap;
 }
 
+.collapsible-card-header {
+  width: calc(100% + 20px);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  margin: -4px -10px 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.collapsible-card-header:hover {
+  background: var(--surface-2);
+  border-color: var(--line-subtle);
+}
+
+.collapsible-card-header:active {
+  background: var(--surface-hover);
+}
+
+.collapsible-header-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.collapsible-counter {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 800;
+  color: var(--text-secondary);
+}
+
+.collapsible-chevron-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+
+.collapsible-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  line-height: 1;
+}
+
+.collapsible-card-body {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-subtle);
+}
+
+.randomize-order-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.randomize-order-btn:not(:disabled):hover {
+  border-color: rgba(225, 6, 0, 0.45);
+}
+
 .selected-tracks-list {
   display: flex;
   flex-direction: column;

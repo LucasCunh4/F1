@@ -91,6 +91,15 @@ async function copyTextToClipboard(text) {
   }
 }
 
+function shuffleArrayFisherYates(items) {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 const client = createRealtimeClient();
 
 const uiState = {
@@ -122,6 +131,7 @@ const uiState = {
     name: '',
     fastestLapPointEnabled: true,
     selectedCircuitIds: [...OFFICIAL_SEASON_24_IDS],
+    trackPickerExpanded: false,
     driverId: '',
     photoName: '',
     submitting: false,
@@ -349,7 +359,7 @@ function renderCreateScreen() {
             >
           </div>
 
-          <div class="fl-toggle-row">
+          <div class="fl-toggle-row" style="margin-bottom:0">
             <div class="fl-toggle-info">
               <div class="fl-toggle-title">Volta Mais Rápida (+1 pt)</div>
               <div class="fl-toggle-sub">Ponto extra para melhor volta no Top 10</div>
@@ -370,17 +380,76 @@ function renderCreateScreen() {
               </button>
             </div>
           </div>
+        </div>
 
-          <div class="quick-preset-row">
+        <div class="card">
+          <button
+            type="button"
+            class="collapsible-card-header"
+            data-action="create-toggle-track-picker"
+            aria-expanded="${cf.trackPickerExpanded ? 'true' : 'false'}"
+            aria-controls="createTrackPickerBody"
+          >
+            <span class="collapsible-header-main">
+              <span class="card-subtitle">Selecionar pistas</span>
+              <span class="collapsible-counter tabular">• ${cf.selectedCircuitIds.length}/${CIRCUITS_CATALOG.length}</span>
+            </span>
+            <span class="collapsible-chevron-wrap">
+              <span>${cf.trackPickerExpanded ? 'Minimizar' : 'Expandir'}</span>
+              <span class="collapsible-chevron" aria-hidden="true">${cf.trackPickerExpanded ? '▴' : '▾'}</span>
+            </span>
+          </button>
+
+          <div class="quick-preset-row" style="margin-top:10px">
             <button type="button" class="btn btn-xs btn-secondary" data-action="create-preset-24">Temporada oficial (24)</button>
             <button type="button" class="btn btn-xs btn-secondary" data-action="create-preset-27">Todas (27)</button>
             <button type="button" class="btn btn-xs btn-ghost" data-action="create-clear-tracks">Limpar</button>
           </div>
+
+          ${cf.trackPickerExpanded ? `
+            <div id="createTrackPickerBody" class="collapsible-card-body">
+              <h3 class="card-subtitle" style="margin-bottom:10px">Pistas oficiais F1 25 (24)</h3>
+              <div class="track-picker-grid">
+                ${standardTracks.map((c) => {
+                  const active = selectedSet.has(c.id);
+                  return `
+                    <button type="button" class="track-chip-btn ${active ? 'selected' : ''}" data-action="create-toggle-track" data-circuit-id="${escapeHtml(c.id)}">
+                      <span class="track-flag">${escapeHtml(c.flag)}</span>
+                      <span class="track-chip-label">${escapeHtml(c.shortName)}</span>
+                      <span class="track-check">${active ? '✓' : '+'}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+
+              <h3 class="card-subtitle" style="margin:14px 0 10px">Pistas invertidas oficiais (3)</h3>
+              <div class="track-picker-grid">
+                ${invertedTracks.map((c) => {
+                  const active = selectedSet.has(c.id);
+                  return `
+                    <button type="button" class="track-chip-btn ${active ? 'selected' : ''}" data-action="create-toggle-track" data-circuit-id="${escapeHtml(c.id)}">
+                      <span class="track-flag">${escapeHtml(c.flag)}</span>
+                      <span class="track-chip-label">${escapeHtml(c.shortName)}</span>
+                      <span class="track-check">${active ? '✓' : '+'}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          ` : ''}
         </div>
 
         <div class="card">
-          <div class="card-row-between" style="margin-bottom:10px">
+          <div class="card-row-between" style="margin-bottom:10px;gap:8px;flex-wrap:wrap">
             <h3 class="card-subtitle">Ordem selecionada (${cf.selectedCircuitIds.length})</h3>
+            <button
+              type="button"
+              class="btn btn-xs btn-secondary randomize-order-btn"
+              data-action="create-randomize-tracks"
+              ${cf.selectedCircuitIds.length < 2 ? 'disabled' : ''}
+            >
+              🔀 Randomizar ordem
+            </button>
           </div>
           ${cf.selectedCircuitIds.length > 0 ? `
             <div class="selected-tracks-list">
@@ -405,38 +474,8 @@ function renderCreateScreen() {
               }).join('')}
             </div>
           ` : `
-            <div class="inline-empty">Selecione ao menos 1 pista abaixo.</div>
+            <div class="inline-empty">Selecione ao menos 1 pista acima.</div>
           `}
-        </div>
-
-        <div class="card">
-          <h3 class="card-subtitle" style="margin-bottom:10px">Pistas oficiais F1 25 (24)</h3>
-          <div class="track-picker-grid">
-            ${standardTracks.map((c) => {
-              const active = selectedSet.has(c.id);
-              return `
-                <button type="button" class="track-chip-btn ${active ? 'selected' : ''}" data-action="create-toggle-track" data-circuit-id="${escapeHtml(c.id)}">
-                  <span class="track-flag">${escapeHtml(c.flag)}</span>
-                  <span class="track-chip-label">${escapeHtml(c.shortName)}</span>
-                  <span class="track-check">${active ? '✓' : '+'}</span>
-                </button>
-              `;
-            }).join('')}
-          </div>
-
-          <h3 class="card-subtitle" style="margin:14px 0 10px">Pistas invertidas oficiais (3)</h3>
-          <div class="track-picker-grid">
-            ${invertedTracks.map((c) => {
-              const active = selectedSet.has(c.id);
-              return `
-                <button type="button" class="track-chip-btn ${active ? 'selected' : ''}" data-action="create-toggle-track" data-circuit-id="${escapeHtml(c.id)}">
-                  <span class="track-flag">${escapeHtml(c.flag)}</span>
-                  <span class="track-chip-label">${escapeHtml(c.shortName)}</span>
-                  <span class="track-check">${active ? '✓' : '+'}</span>
-                </button>
-              `;
-            }).join('')}
-          </div>
         </div>
 
         <div class="flow-footer-sticky">
@@ -2451,6 +2490,7 @@ function wireEvents() {
           name: '',
           fastestLapPointEnabled: true,
           selectedCircuitIds: [...OFFICIAL_SEASON_24_IDS],
+          trackPickerExpanded: false,
           driverId: '',
           photoName: '',
           submitting: false,
@@ -2489,6 +2529,11 @@ function wireEvents() {
         renderApp();
         break;
 
+      case 'create-toggle-track-picker':
+        uiState.createFlow.trackPickerExpanded = !uiState.createFlow.trackPickerExpanded;
+        renderApp();
+        break;
+
       case 'create-preset-24':
         uiState.createFlow.selectedCircuitIds = [...OFFICIAL_SEASON_24_IDS];
         renderApp();
@@ -2501,7 +2546,18 @@ function wireEvents() {
 
       case 'create-clear-tracks':
         uiState.createFlow.selectedCircuitIds = [];
+        uiState.createFlow.trackPickerExpanded = true;
         renderApp();
+        break;
+
+      case 'create-randomize-tracks':
+        if (uiState.createFlow.selectedCircuitIds.length >= 2) {
+          uiState.createFlow.selectedCircuitIds = shuffleArrayFisherYates(
+            uiState.createFlow.selectedCircuitIds
+          );
+          renderApp();
+          showToast('Ordem das pistas randomizada!');
+        }
         break;
 
       case 'create-toggle-track': {

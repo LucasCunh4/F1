@@ -1,7 +1,6 @@
 // Integração oficial com a API REST do Gemini Vision (generateContent) em memória.
-// Otimizado para baixa latência (timeout individual de 20s por modelo, orçamento total
-// de 50s, retry automático sem thinkingConfig em HTTP 400, descoberta automática de
-// modelos flash com cache em memória em caso de 404 e descarte imediato das imagens).
+// Payload mínimo universal (sem thinkingConfig e sem responseSchema), retry em 503/429,
+// descoberta automática de modelos flash com cache em memória e descarte imediato das imagens.
 
 import { DRIVERS_2025, TEAMS_BY_ID } from '../../shared/grid-2025.mjs';
 import {
@@ -21,8 +20,11 @@ export const FALLBACK_FLASH_MODELS = [
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const PER_ATTEMPT_TIMEOUT_MS = 20000; // 20s por tentativa individual
-const TOTAL_BUDGET_MS = 50000; // Orçamento total máximo de 50s somando fallbacks
+const TOTAL_BUDGET_MS = 50000; // Orçamento total máximo de 50s somando retries e fallbacks
+const TRANSIENT_RETRY_DELAY_MS = 1500; // Espera breve antes de 1 retry em HTTP 503/429
 const DISCOVERY_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutos em memória no Worker
+const VALID_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const VALID_ENTRY_STATUSES = new Set(['FINISHED', 'DNF', 'DSQ', 'DNS']);
 
 // Cache leve em memória no isolate do Worker (evita consultas repetidas a /v1beta/models)
 const discoveredModelsCache = {
@@ -30,89 +32,14 @@ const discoveredModelsCache = {
   expiresAt: 0
 };
 
-// Memoriza modelos que rejeitam thinkingBudget: 0 com HTTP 400 para evitar retry extra
-const modelsRejectingThinkingBudgetZero = new Set();
-
 export function clearGeminiVisionRuntimeCaches() {
   discoveredModelsCache.models = [];
   discoveredModelsCache.expiresAt = 0;
-  modelsRejectingThinkingBudgetZero.clear();
 }
 
-// Schema estritamente compatível com a API REST v1beta do Gemini:
-// Apenas type, properties, items, enum e required.
-const VISION_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    detected_session_type: {
-      type: 'STRING',
-      enum: ['RACE', 'UNKNOWN']
-    },
-    detected_round_id: {
-      type: 'STRING'
-    },
-    detected_track_name: {
-      type: 'STRING'
-    },
-    fastest_lap_driver_id: {
-      type: 'STRING'
-    },
-    fastest_lap_time: {
-      type: 'STRING'
-    },
-    general_notes: {
-      type: 'STRING'
-    },
-    images: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          image_index: { type: 'INTEGER' },
-          is_readable: { type: 'BOOLEAN' },
-          image_notes: { type: 'STRING' },
-          entries: {
-            type: 'ARRAY',
-            items: {
-              type: 'OBJECT',
-              properties: {
-                position: { type: 'INTEGER' },
-                driver_id: { type: 'STRING' },
-                raw_driver_text: { type: 'STRING' },
-                team_hint: { type: 'STRING' },
-                status: {
-                  type: 'STRING',
-                  enum: ['FINISHED', 'DNF', 'DSQ', 'DNS']
-                },
-                fastest_lap: { type: 'BOOLEAN' },
-                best_lap_time: { type: 'STRING' },
-                confidence: { type: 'NUMBER' },
-                notes: { type: 'STRING' }
-              },
-              required: [
-                'position',
-                'raw_driver_text',
-                'status',
-                'fastest_lap',
-                'best_lap_time',
-                'confidence'
-              ]
-            }
-          }
-        },
-        required: ['image_index', 'is_readable', 'entries']
-      }
-    }
-  },
-  required: [
-    'detected_session_type',
-    'detected_round_id',
-    'detected_track_name',
-    'fastest_lap_driver_id',
-    'fastest_lap_time',
-    'images'
-  ]
-};
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 export function sanitizePureBase64(raw) {
   let str = String(raw || '').trim();
@@ -126,6 +53,13 @@ export function sanitizePureBase64(raw) {
   if (mod === 2) str += '==';
   else if (mod === 3) str += '=';
   return str;
+}
+
+export function normalizeImageMimeType(rawMime) {
+  const normalized = String(rawMime || '').trim().toLowerCase();
+  if (normalized === 'image/jpg') return 'image/jpeg';
+  if (VALID_IMAGE_MIMES.has(normalized)) return normalized;
+  return 'image/jpeg';
 }
 
 function sanitizeApiKey(raw) {
@@ -142,51 +76,30 @@ function normalizeModelId(rawModel) {
     .trim();
 }
 
-export function shouldAttemptZeroThinkingBudget(modelId) {
-  const normalized = normalizeModelId(modelId).toLowerCase();
-  if (!normalized || modelsRejectingThinkingBudgetZero.has(normalized)) {
-    return false;
-  }
-  // Modelos 2.5+, 3.x+ e aliases flash-latest podem ativar thinking por padrão;
-  // se algum modelo rejeitar thinkingBudget: 0 com HTTP 400, fazemos retry automático sem thinkingConfig.
-  if (/^gemini-(?:2\.5|[3-9](?:\.\d+)?)(?:-|$)/i.test(normalized)) {
-    return true;
-  }
-  return normalized === 'gemini-flash-latest' || normalized === 'gemini-flash-lite-latest';
-}
-
-export function buildGenerationConfigForModel(modelId, { disableThinking = true } = {}) {
-  const config = {
-    temperature: 0.1,
+export function buildGenerationConfigForModel() {
+  return {
     responseMimeType: 'application/json',
-    responseSchema: VISION_RESPONSE_SCHEMA
+    temperature: 0.1
   };
-  if (disableThinking && shouldAttemptZeroThinkingBudget(modelId)) {
-    config.thinkingConfig = { thinkingBudget: 0 };
-  }
-  return config;
 }
 
-function isThinkingConfigRejection(httpStatus, upstreamMsg) {
-  if (httpStatus !== 400) return false;
-  return /thinking|thinking_?budget|thinking_?config|thinking_?level|budget\s*0/i.test(
-    String(upstreamMsg || '')
-  );
-}
-
-function summarizeUpstreamErrorBody(rawBodyText) {
+function summarizeUpstreamErrorBody(rawBodyText, { fullDetails = false } = {}) {
   const raw = String(rawBodyText || '').trim();
   if (!raw) return 'sem corpo de erro';
+  const maxLen = fullDetails ? 600 : 220;
   try {
     const parsed = JSON.parse(raw);
     const err = parsed?.error;
     if (err && typeof err === 'object') {
       const statusTag = err.status ? `[${err.status}] ` : '';
       const msg = err.message || JSON.stringify(err);
-      return `${statusTag}${msg}`.slice(0, 180);
+      const detailsStr = fullDetails && Array.isArray(err.details) && err.details.length > 0
+        ? ` | details=${JSON.stringify(err.details)}`
+        : '';
+      return `${statusTag}${msg}${detailsStr}`.slice(0, maxLen);
     }
   } catch {}
-  return raw.replace(/\s+/g, ' ').slice(0, 160);
+  return raw.replace(/\s+/g, ' ').slice(0, maxLen);
 }
 
 function scoreDiscoveredFlashModel(modelId) {
@@ -245,7 +158,7 @@ async function discoverActiveFlashModels(apiKey, timeoutMs = 5000) {
       })
       .map((m) => normalizeModelId(m.name))
       .sort((a, b) => scoreDiscoveredFlashModel(b) - scoreDiscoveredFlashModel(a))
-      .slice(0, 5);
+      .slice(0, 6);
 
     if (filtered.length > 0) {
       discoveredModelsCache.models = filtered;
@@ -313,6 +226,38 @@ function buildPromptText({
       ].join('\n')
     : '';
 
+  const jsonContract = [
+    'FORMATO JSON OBRIGATÓRIO (responda APENAS com um único objeto JSON válido, sem markdown, sem ``` e sem texto extra):',
+    '{',
+    '  "detected_session_type": "RACE",',
+    '  "detected_round_id": "string exato de round_id acima ou \\"\\"",',
+    '  "detected_track_name": "texto bruto lido no canto superior esquerdo ou \\"\\"",',
+    '  "fastest_lap_driver_id": "driver_id ou \\"\\"",',
+    '  "fastest_lap_time": "tempo exato ex: \\"1:18.432\\" ou \\"\\"",',
+    '  "general_notes": "string ou \\"\\"",',
+    '  "images": [',
+    '    {',
+    '      "image_index": 1,',
+    '      "is_readable": true,',
+    '      "image_notes": "string ou \\"\\"",',
+    '      "entries": [',
+    '        {',
+    '          "position": 1,',
+    '          "driver_id": "driver_id ou \\"\\"",',
+    '          "raw_driver_text": "nome lido na imagem",',
+    '          "team_hint": "nome da equipe ou \\"\\"",',
+    '          "status": "FINISHED",',
+    '          "fastest_lap": false,',
+    '          "best_lap_time": "tempo ex: \\"1:18.432\\" SOMENTE para humanos; \\"\\" para bots",',
+    '          "confidence": 0.95,',
+    '          "notes": "string ou \\"\\""',
+    '        }',
+    '      ]',
+    '    }',
+    '  ]',
+    '}'
+  ].join('\n');
+
   return [
     `Extraia o resultado de CORRIDA (RACE) do jogo F1 25 em JSON. Fotos: ${imageCount}.`,
     calendarSection,
@@ -329,8 +274,86 @@ function buildPromptText({
     '- `status`: "FINISHED" (tempo/+volta), "DNF" (DNF/RET/NC), "DSQ" (DSQ/DQ) ou "DNS".',
     '- VOLTA MAIS RÁPIDA OFICIAL DA CORRIDA: Identifique o piloto com ícone/destaque roxo ou painel de Melhor Volta / Fastest Lap e o TEMPO EXATO dessa volta (formato ex.: "1:18.432"). Marque `fastest_lap: true` na linha correspondente, preencha `fastest_lap_driver_id` com o `driver_id` e `fastest_lap_time` com o tempo exato. Se não estiver visível/legível, retorne "" (NUNCA invente um tempo).',
     '- MELHOR VOLTA PESSOAL (`best_lap_time`) EXCLUSIVA PARA JOGADORES HUMANOS: Para TODOS os JOGADORES HUMANOS visíveis nas imagens, leia o tempo na coluna "Melhor Volta" / "Best Lap" da linha dele (ex.: "1:18.432") e coloque em `best_lap_time` (ou "" se ilegível/cortado — NUNCA invente). Para TODOS os bots (pilotos de IA), retorne SEMPRE `best_lap_time: ""`.',
-    '- Se ilegível, `is_readable: false` e motivo curto em `image_notes`.'
+    '- Se ilegível, `is_readable: false` e motivo curto em `image_notes`.',
+    jsonContract
   ].filter(Boolean).join('\n');
+}
+
+function validateAndNormalizeStructuredPayload(parsed, model, finishReason) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new AppError(
+      'VISION_UPSTREAM_ERROR',
+      'A IA retornou um formato JSON inesperado (objeto esperado).',
+      502,
+      {
+        upstreamStatus: 200,
+        model,
+        upstreamMessage: `JSON raiz inválido (${finishReason})`
+      }
+    );
+  }
+
+  let rawImages = Array.isArray(parsed.images) ? parsed.images : null;
+  if (!rawImages && Array.isArray(parsed.entries)) {
+    rawImages = [{ image_index: 1, is_readable: true, image_notes: '', entries: parsed.entries }];
+  }
+  if (!rawImages) {
+    throw new AppError(
+      'VISION_UPSTREAM_ERROR',
+      'A resposta JSON da IA não contém o campo obrigatório `images`.',
+      502,
+      {
+        upstreamStatus: 200,
+        model,
+        upstreamMessage: `campo images ausente (${finishReason})`
+      }
+    );
+  }
+
+  const normalizedImages = rawImages
+    .filter((img) => img && typeof img === 'object')
+    .map((img, idx) => {
+      const rawEntries = Array.isArray(img.entries) ? img.entries : [];
+      const entries = rawEntries
+        .filter((e) => e && typeof e === 'object')
+        .map((e) => {
+          const posNum = Number(e.position);
+          const rawStatus = String(e.status || 'FINISHED').trim().toUpperCase();
+          const status = VALID_ENTRY_STATUSES.has(rawStatus) ? rawStatus : 'FINISHED';
+          const confNum = Number(e.confidence);
+          return {
+            position: Number.isFinite(posNum) ? Math.trunc(posNum) : 0,
+            driver_id: String(e.driver_id || '').trim(),
+            raw_driver_text: String(e.raw_driver_text || '').trim(),
+            team_hint: String(e.team_hint || '').trim(),
+            status,
+            fastest_lap: Boolean(e.fastest_lap),
+            best_lap_time: e.best_lap_time != null ? String(e.best_lap_time).trim() : '',
+            confidence: Number.isFinite(confNum) ? Math.max(0, Math.min(1, confNum)) : 0.85,
+            notes: e.notes != null ? String(e.notes).trim() : ''
+          };
+        });
+
+      const imgIdxNum = Number(img.image_index);
+      return {
+        image_index: Number.isFinite(imgIdxNum) && imgIdxNum > 0 ? Math.trunc(imgIdxNum) : idx + 1,
+        is_readable: img.is_readable !== false,
+        image_notes: img.image_notes != null ? String(img.image_notes).trim() : '',
+        entries
+      };
+    });
+
+  const sessionType = String(parsed.detected_session_type || 'RACE').trim().toUpperCase();
+
+  return {
+    detected_session_type: sessionType === 'UNKNOWN' ? 'UNKNOWN' : 'RACE',
+    detected_round_id: parsed.detected_round_id != null ? String(parsed.detected_round_id).trim() : '',
+    detected_track_name: parsed.detected_track_name != null ? String(parsed.detected_track_name).trim() : '',
+    fastest_lap_driver_id: parsed.fastest_lap_driver_id != null ? String(parsed.fastest_lap_driver_id).trim() : '',
+    fastest_lap_time: parsed.fastest_lap_time != null ? String(parsed.fastest_lap_time).trim() : '',
+    general_notes: parsed.general_notes != null ? String(parsed.general_notes).trim() : '',
+    images: normalizedImages
+  };
 }
 
 function extractStructuredGeminiResponse(responseJson, model) {
@@ -367,16 +390,20 @@ function extractStructuredGeminiResponse(responseJson, model) {
     );
   }
 
+  let parsed = null;
   try {
-    return JSON.parse(cleaned);
+    parsed = JSON.parse(cleaned);
   } catch {
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
     if (firstBrace >= 0 && lastBrace > firstBrace) {
       try {
-        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+        parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
       } catch {}
     }
+  }
+
+  if (!parsed) {
     const snippet = cleaned.replace(/\s+/g, ' ').slice(0, 160);
     throw new AppError(
       'VISION_UPSTREAM_ERROR',
@@ -389,6 +416,8 @@ function extractStructuredGeminiResponse(responseJson, model) {
       }
     );
   }
+
+  return validateAndNormalizeStructuredPayload(parsed, model, finishReason);
 }
 
 export async function processResultImagesWithGemini({
@@ -400,7 +429,8 @@ export async function processResultImagesWithGemini({
   fastestLapPointEnabled = true,
   images = [],
   perAttemptTimeoutMs = PER_ATTEMPT_TIMEOUT_MS,
-  totalBudgetMs = TOTAL_BUDGET_MS
+  totalBudgetMs = TOTAL_BUDGET_MS,
+  transientRetryDelayMs = TRANSIENT_RETRY_DELAY_MS
 }) {
   const apiKey = sanitizeApiKey(env?.GEMINI_API_KEY);
   if (!apiKey) {
@@ -417,6 +447,7 @@ export async function processResultImagesWithGemini({
   for (let i = 0; i < images.length; i += 1) {
     const img = images[i];
     if (img && typeof img === 'object') {
+      img.mimeType = normalizeImageMimeType(img.mimeType);
       img.base64Data = sanitizePureBase64(img.base64Data);
       if (!img.base64Data || !/^[A-Za-z0-9+/]+=*$/.test(img.base64Data)) {
         throw new AppError(
@@ -446,7 +477,6 @@ export async function processResultImagesWithGemini({
     rounds: calendarRounds,
     roundInfo,
     participants,
-    fastestLapPointEnabled: fastestLapPointEnabled !== false,
     imageCount: images.length
   });
 
@@ -455,7 +485,7 @@ export async function processResultImagesWithGemini({
     parts.push({ text: `IMAGEM ${idx + 1}:` });
     parts.push({
       inlineData: {
-        mimeType: img.mimeType || 'image/jpeg',
+        mimeType: normalizeImageMimeType(img.mimeType),
         data: img.base64Data
       }
     });
@@ -472,7 +502,6 @@ export async function processResultImagesWithGemini({
   const attemptedModels = [];
   const attemptDiagnostics = [];
   let dynamicDiscoveryDone = false;
-  let sawModelNotFound = false;
   let structured = null;
   let usedModel = configuredModel;
   let lastHttpStatus = null;
@@ -490,8 +519,7 @@ export async function processResultImagesWithGemini({
       attemptedModels.push(currentModel);
       usedModel = currentModel;
 
-      let disableThinking = shouldAttemptZeroThinkingBudget(currentModel);
-      let retriedWithoutThinking = false;
+      let retriedTransient = false;
 
       while (true) {
         const currentRemainingBudget = totalBudgetMs - (Date.now() - startedAt);
@@ -503,8 +531,6 @@ export async function processResultImagesWithGemini({
         const attemptLimitMs = Math.min(perAttemptTimeoutMs, currentRemainingBudget);
         const attemptController = new AbortController();
         const attemptTimer = setTimeout(() => attemptController.abort(), attemptLimitMs);
-        const generationConfig = buildGenerationConfigForModel(currentModel, { disableThinking });
-        const sentThinkingConfig = Boolean(generationConfig.thinkingConfig);
 
         const attemptPayload = {
           contents: [
@@ -513,7 +539,7 @@ export async function processResultImagesWithGemini({
               parts
             }
           ],
-          generationConfig
+          generationConfig: buildGenerationConfigForModel()
         };
 
         try {
@@ -555,32 +581,22 @@ export async function processResultImagesWithGemini({
           }
 
           const rawErrorText = await response.text();
-          const shortUpstreamMsg = summarizeUpstreamErrorBody(rawErrorText);
-
-          // Compatibilidade com modelos 3.x+: se HTTP 400 rejeitar thinkingBudget/thinkingConfig,
-          // repete imediatamente no mesmo modelo sem thinkingConfig antes de passar para fallback.
-          if (sentThinkingConfig && !retriedWithoutThinking && isThinkingConfigRejection(response.status, shortUpstreamMsg)) {
-            modelsRejectingThinkingBudgetZero.add(normalizeModelId(currentModel).toLowerCase());
-            disableThinking = false;
-            retriedWithoutThinking = true;
-            console.warn('[GeminiVision] Modelo rejeitou thinkingConfig com HTTP 400; repetindo sem thinkingConfig', {
-              model: currentModel,
-              upstreamMessage: shortUpstreamMsg
-            });
-            continue;
-          }
+          const isBadRequest = response.status === 400;
+          const shortUpstreamMsg = summarizeUpstreamErrorBody(rawErrorText, {
+            fullDetails: isBadRequest
+          });
 
           console.error('[GeminiVision] Erro HTTP na tentativa generateContent', {
             model: currentModel,
             upstreamStatus: response.status,
-            thinkingDisabled: sentThinkingConfig,
-            upstreamMessage: shortUpstreamMsg
+            attempt: retriedTransient ? 2 : 1,
+            upstreamMessage: shortUpstreamMsg,
+            ...(isBadRequest ? { rawErrorBody: rawErrorText } : {})
           });
-
-          attemptDiagnostics.push(`${currentModel}: HTTP ${response.status} ${shortUpstreamMsg}`);
 
           // Erros de autenticação/chave inválida são fatais para todos os modelos — interrompe imediatamente
           if (response.status === 401 || response.status === 403) {
+            attemptDiagnostics.push(`${currentModel}: HTTP ${response.status} ${shortUpstreamMsg}`);
             throw new AppError(
               'VISION_AUTH_ERROR',
               'A API Gemini recusou a chave ou permissão do projeto (verifique GEMINI_API_KEY e restrições da chave).',
@@ -594,14 +610,24 @@ export async function processResultImagesWithGemini({
             );
           }
 
-          const isModelNotFound =
-            response.status === 404 ||
-            (response.status === 400 && /not found|not supported for generateContent|model.*does not exist/i.test(shortUpstreamMsg));
-
-          if (isModelNotFound) {
-            sawModelNotFound = true;
+          // Em HTTP 503 (UNAVAILABLE) ou 429, aguarda brevemente e faz 1 retry no mesmo modelo antes de trocar
+          if ((response.status === 503 || response.status === 429) && !retriedTransient) {
+            const delayMs = Math.max(0, Number(transientRetryDelayMs) || 0);
+            const budgetAfterWait = totalBudgetMs - (Date.now() - startedAt) - delayMs;
+            if (budgetAfterWait >= 2500) {
+              retriedTransient = true;
+              console.warn('[GeminiVision] Erro transitório HTTP ' + response.status + '; aguardando para 1 retry no mesmo modelo', {
+                model: currentModel,
+                delayMs
+              });
+              if (delayMs > 0) {
+                await sleep(delayMs);
+              }
+              continue;
+            }
           }
 
+          attemptDiagnostics.push(`${currentModel}: HTTP ${response.status} ${shortUpstreamMsg}`);
           break;
         } catch (attemptErr) {
           if (attemptErr instanceof AppError) {
@@ -633,8 +659,9 @@ export async function processResultImagesWithGemini({
         break;
       }
 
-      // Se esgotou a lista fixa após 404, descobre modelos flash ativos automaticamente (com cache em memória)
-      if (sawModelNotFound && !dynamicDiscoveryDone && idx === candidateModels.length - 1) {
+      // Sempre que a lista fixa falhar por completo (404, 400, 503, 429 ou timeout),
+      // descobre modelos flash/flash-lite ativos via GET /v1beta/models?key=... (com cache em memória)
+      if (!dynamicDiscoveryDone && idx === candidateModels.length - 1) {
         dynamicDiscoveryDone = true;
         const leftForDiscovery = Math.min(5000, totalBudgetMs - (Date.now() - startedAt));
         if (leftForDiscovery > 1500) {

@@ -264,12 +264,13 @@ test('ChampionshipHub SQLite: campeonato isolado por código, 27 pistas, ações
   assert.ok(broadcasts.length >= 3);
 });
 
-test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig em HTTP 400 e descoberta automática em 404 com cache', async () => {
+test('Gemini Vision: payload mínimo sem thinkingConfig/responseSchema, retry 503 e descoberta automática em falha total', async () => {
   const {
     DEFAULT_GEMINI_MODEL,
     FALLBACK_FLASH_MODELS,
     processResultImagesWithGemini,
     sanitizePureBase64,
+    normalizeImageMimeType,
     buildGenerationConfigForModel,
     clearGeminiVisionRuntimeCaches
   } = await import('../src/gemini-vision.mjs');
@@ -288,80 +289,90 @@ test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig e
     sanitizePureBase64('  data:image/jpeg;base64, QUJD\r\nREVG  '),
     'QUJDREVG'
   );
+  assert.equal(normalizeImageMimeType('image/jpg'), 'image/jpeg');
+  assert.equal(normalizeImageMimeType('image/png'), 'image/png');
+  assert.equal(normalizeImageMimeType('image/webp'), 'image/webp');
+  assert.equal(normalizeImageMimeType('application/octet-stream'), 'image/jpeg');
 
-  assert.deepEqual(buildGenerationConfigForModel('gemini-3.5-flash-lite').thinkingConfig, { thinkingBudget: 0 });
-  assert.equal('thinkingConfig' in buildGenerationConfigForModel('gemini-3.5-flash-lite', { disableThinking: false }), false);
+  assert.deepEqual(buildGenerationConfigForModel(), {
+    responseMimeType: 'application/json',
+    temperature: 0.1
+  });
 
   await assert.rejects(
     () => processResultImagesWithGemini({ env: { GEMINI_API_KEY: '   ' }, captureScope: 'RACE', images: [] }),
     (err) => err.code === 'GEMINI_KEY_MISSING'
   );
 
-  const sampleStructuredResponse = {
+  const sampleJsonText = JSON.stringify({
+    detected_session_type: 'RACE',
+    detected_round_id: 'rnd-2',
+    detected_track_name: 'Áustria Invertida',
+    fastest_lap_driver_id: 'gabriel-bortoleto',
+    fastest_lap_time: '1:06.912',
+    general_notes: 'Reflexo leve',
+    images: [
+      {
+        image_index: 1,
+        is_readable: true,
+        entries: [
+          { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, best_lap_time: '1:06.912', confidence: 0.96 },
+          { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.95 }
+        ]
+      },
+      {
+        image_index: 2,
+        is_readable: true,
+        entries: [
+          { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.93 },
+          { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, best_lap_time: '', confidence: 0.4, notes: 'Nome borrado' }
+        ]
+      }
+    ]
+  });
+
+  const sampleMarkdownFencedResponse = {
     candidates: [{
       finishReason: 'STOP',
       content: {
-        parts: [{
-          text: JSON.stringify({
-            detected_session_type: 'RACE',
-            detected_round_id: 'rnd-2',
-            detected_track_name: 'Áustria Invertida',
-            fastest_lap_driver_id: 'gabriel-bortoleto',
-            fastest_lap_time: '1:06.912',
-            general_notes: 'Reflexo leve',
-            images: [
-              {
-                image_index: 1,
-                is_readable: true,
-                entries: [
-                  { position: 1, driver_id: 'gabriel-bortoleto', raw_driver_text: 'Lucas', status: 'FINISHED', fastest_lap: true, best_lap_time: '1:06.912', confidence: 0.96 },
-                  { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.95 }
-                ]
-              },
-              {
-                image_index: 2,
-                is_readable: true,
-                entries: [
-                  { position: 2, driver_id: 'lewis-hamilton', raw_driver_text: 'L. HAMILTON', status: 'FINISHED', fastest_lap: false, best_lap_time: '1:07.400', confidence: 0.93 },
-                  { position: 4, driver_id: '', raw_driver_text: 'BORRADO_TV', status: 'DNF', fastest_lap: false, best_lap_time: '', confidence: 0.4, notes: 'Nome borrado' }
-                ]
-              }
-            ]
-          })
-        }]
+        parts: [{ text: '```json\n' + sampleJsonText + '\n```' }]
       }
     }]
   };
 
   const originalFetch = globalThis.fetch;
   try {
-    // 1) Retry automático no MESMO modelo quando HTTP 400 rejeita thinkingConfig/thinkingBudget
-    let thinkingRetryCalls = 0;
+    // 1) Payload estritamente limpo + retry automático após HTTP 503 no mesmo modelo + limpeza de ```json```
+    let primaryCalls = 0;
     let capturedPrompt = '';
     globalThis.fetch = async (url, init) => {
       assert.equal(init.headers['x-goog-api-key'], 'test-secret-key');
       const urlStr = String(url);
       assert.ok(urlStr.includes('gemini-3.5-flash-lite:generateContent'));
       const parsedReq = JSON.parse(init.body);
+      assert.deepEqual(Object.keys(parsedReq).sort(), ['contents', 'generationConfig']);
+      assert.deepEqual(parsedReq.generationConfig, {
+        responseMimeType: 'application/json',
+        temperature: 0.1
+      });
       capturedPrompt = parsedReq.contents[0].parts[0].text;
-      const sentInline = parsedReq.contents[0].parts[2].inlineData.data;
-      assert.equal(sentInline.includes('data:'), false);
-      assert.equal(/\s/.test(sentInline), false);
+      const inlinePart = parsedReq.contents[0].parts[2].inlineData;
+      assert.equal(inlinePart.mimeType, 'image/jpeg');
+      assert.equal(inlinePart.data.includes('data:'), false);
+      assert.equal(/\s/.test(inlinePart.data), false);
 
-      thinkingRetryCalls += 1;
-      if (thinkingRetryCalls === 1) {
-        assert.deepEqual(parsedReq.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+      primaryCalls += 1;
+      if (primaryCalls === 1) {
         return new Response(
-          JSON.stringify({ error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Budget 0 is not supported by thinkingConfig on this model' } }),
-          { status: 400 }
+          JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE', message: 'This model is currently experiencing high demand.' } }),
+          { status: 503 }
         );
       }
-      assert.equal('thinkingConfig' in parsedReq.generationConfig, false);
-      return new Response(JSON.stringify(sampleStructuredResponse), { status: 200 });
+      return new Response(JSON.stringify(sampleMarkdownFencedResponse), { status: 200 });
     };
 
     const images = [
-      { name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'data:image/jpeg;base64,\n' + 'QUJD'.repeat(40) },
+      { name: 'img1.jpg', mimeType: 'image/jpg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'data:image/jpeg;base64,\n' + 'QUJD'.repeat(40) },
       { name: 'img2.jpg', mimeType: 'image/jpeg', sizeBytes: 120, width: 1280, height: 720, base64Data: 'QUJD'.repeat(40) + '\r\n' }
     ];
 
@@ -375,14 +386,16 @@ test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig e
       participants: [{ name: 'Lucas', driverId: 'gabriel-bortoleto' }],
       fastestLapPointEnabled: true,
       images,
-      perAttemptTimeoutMs: 200,
-      totalBudgetMs: 10000
+      perAttemptTimeoutMs: 500,
+      totalBudgetMs: 10000,
+      transientRetryDelayMs: 5
     });
 
-    assert.equal(thinkingRetryCalls, 2);
+    assert.equal(primaryCalls, 2);
     assert.equal(out.model, 'gemini-3.5-flash-lite');
     assert.equal(capturedPrompt.includes('Gabriel Bortoleto'), false);
     assert.equal(capturedPrompt.includes('Lucas'), true);
+    assert.equal(capturedPrompt.includes('FORMATO JSON OBRIGATÓRIO'), true);
     assert.equal(out.detectedRoundId, 'rnd-2');
     assert.equal(out.detectedTrackName, 'Áustria Invertida');
     assert.equal(out.fastestLapDriverId, 'gabriel-bortoleto');
@@ -396,7 +409,7 @@ test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig e
     assert.equal(out.conferenceGrid[1].bestLapTime, null);
     assert.equal(out.conferenceGrid[1].deduplicated, true);
 
-    // 2) Descoberta automática em GET /v1beta/models?key=... quando lista fixa retorna 404 (com cache em memória)
+    // 2) Descoberta automática quando lista fixa falha por completo (400 / 503) + cache em memória
     clearGeminiVisionRuntimeCaches();
     let discoveryCalls = 0;
     const calledModels = [];
@@ -406,35 +419,42 @@ test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig e
         discoveryCalls += 1;
         return new Response(JSON.stringify({
           models: [
-            { name: 'models/gemini-3.0-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-3.5-flash', supportedGenerationMethods: ['generateContent'] },
             { name: 'models/gemini-4.0-flash-lite', supportedGenerationMethods: ['generateContent'] },
-            { name: 'models/gemini-4.0-flash-tts', supportedGenerationMethods: ['generateContent'] },
-            { name: 'models/gemini-4.0-pro', supportedGenerationMethods: ['generateContent'] }
+            { name: 'models/gemini-4.0-flash-tts', supportedGenerationMethods: ['generateContent'] }
           ]
         }), { status: 200 });
       }
       if (urlStr.includes('gemini-4.0-flash-lite:generateContent')) {
         calledModels.push('gemini-4.0-flash-lite');
-        return new Response(JSON.stringify(sampleStructuredResponse), { status: 200 });
+        return new Response(JSON.stringify(sampleMarkdownFencedResponse), { status: 200 });
       }
       const m = urlStr.match(/\/models\/([^:]+):generateContent/);
       if (m) calledModels.push(decodeURIComponent(m[1]));
+      if (urlStr.includes('gemini-flash-latest:generateContent')) {
+        return new Response(
+          JSON.stringify({ error: { code: 503, status: 'UNAVAILABLE', message: 'high demand' } }),
+          { status: 503 }
+        );
+      }
       return new Response(
-        JSON.stringify({ error: { code: 404, status: 'NOT_FOUND', message: 'model not found' } }),
-        { status: 404 }
+        JSON.stringify({ error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Request contains an invalid argument.' } }),
+        { status: 400 }
       );
     };
 
     const discoveredOut = await processResultImagesWithGemini({
       env: { GEMINI_API_KEY: 'test-secret-key' },
       captureScope: 'RACE',
-      images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
+      images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }],
+      transientRetryDelayMs: 5
     });
     assert.equal(discoveryCalls, 1);
     assert.equal(discoveredOut.model, 'gemini-4.0-flash-lite');
     assert.deepEqual(calledModels, [
       'gemini-3.5-flash-lite',
       'gemini-flash-latest',
+      'gemini-flash-latest', // 1 retry no HTTP 503
       'gemini-flash-lite-latest',
       'gemini-4.0-flash-lite'
     ]);
@@ -443,33 +463,46 @@ test('Gemini Vision: gemini-3.5-flash-lite principal, retry sem thinkingConfig e
     await processResultImagesWithGemini({
       env: { GEMINI_API_KEY: 'test-secret-key' },
       captureScope: 'RACE',
-      images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
+      images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }],
+      transientRetryDelayMs: 5
     });
     assert.equal(discoveryCalls, 1);
 
-    // 3) Diagnóstico consolidado por modelo quando todos falham
+    // 3) Diagnóstico completo de HTTP 400 (incluindo details) quando todos falham
     clearGeminiVisionRuntimeCaches();
     globalThis.fetch = async (url) => {
-      if (String(url).includes('gemini-3.5-flash-lite:generateContent')) {
+      const urlStr = String(url);
+      if (urlStr.includes('/v1beta/models?')) {
+        return new Response(JSON.stringify({ models: [] }), { status: 200 });
+      }
+      if (urlStr.includes('gemini-3.5-flash-lite:generateContent')) {
         return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED', message: 'quota 3.5' } }), { status: 429 });
       }
-      if (String(url).includes('gemini-flash-latest:generateContent')) {
+      if (urlStr.includes('gemini-flash-latest:generateContent')) {
         return new Response(JSON.stringify({ error: { status: 'UNAVAILABLE', message: 'overloaded' } }), { status: 503 });
       }
-      return new Response(JSON.stringify({ error: { status: 'INVALID_ARGUMENT', message: 'bad image' } }), { status: 400 });
+      return new Response(JSON.stringify({
+        error: {
+          status: 'INVALID_ARGUMENT',
+          message: 'bad image',
+          details: [{ reason: 'IMAGE_DECODE_FAILED' }]
+        }
+      }), { status: 400 });
     };
 
     await assert.rejects(
       () => processResultImagesWithGemini({
         env: { GEMINI_API_KEY: 'test-secret-key' },
         captureScope: 'RACE',
-        images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }]
+        images: [{ name: 'img1.jpg', mimeType: 'image/jpeg', sizeBytes: 120, base64Data: 'QUJD'.repeat(40) }],
+        transientRetryDelayMs: 5
       }),
       (err) => {
         const formatted = formatError(err);
         assert.ok(formatted.upstreamMessage.includes('gemini-3.5-flash-lite: HTTP 429'));
         assert.ok(formatted.upstreamMessage.includes('gemini-flash-latest: HTTP 503'));
         assert.ok(formatted.upstreamMessage.includes('gemini-flash-lite-latest: HTTP 400'));
+        assert.ok(formatted.upstreamMessage.includes('IMAGE_DECODE_FAILED'));
         return true;
       }
     );

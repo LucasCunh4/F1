@@ -1405,8 +1405,405 @@ button:disabled {
 }
 
 /* ==========================================================================
-   3. ESTATÍSTICAS
+   3. ESTATÍSTICAS (POR PILOTO & ESTATÍSTICAS GERAIS)
    ========================================================================== */
+.stats-subtabs-bar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-sm);
+  max-width: 440px;
+}
+
+.stats-subtab-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 800;
+  padding: 8px 12px;
+  border-radius: 6px;
+  text-align: center;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.stats-subtab-btn:hover:not(.active) {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.stats-subtab-btn.active {
+  background: var(--f1-red);
+  color: #FFFFFF;
+}
+
+/* Matriz de Resultados da Temporada (Estatísticas gerais) */
+.season-matrix-card {
+  background: var(--surface-1);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.season-matrix-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.season-matrix-table {
+  width: 100%;
+  min-width: max-content;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: auto;
+}
+
+.season-matrix-table thead th {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-strong);
+  padding: 8px 4px 7px;
+  text-align: center;
+  vertical-align: bottom;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.season-matrix-table thead th.matrix-col-driver {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+  text-align: left;
+  padding: 8px 10px 7px 12px;
+  background: var(--surface-2);
+  border-right: 1px solid var(--line-strong);
+  box-shadow: 4px 0 10px rgba(0, 0, 0, 0.28);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+
+.season-matrix-table thead th.matrix-col-track {
+  min-width: 44px;
+  width: 44px;
+}
+
+.season-matrix-table thead th.matrix-col-track.is-pending {
+  opacity: 0.42;
+}
+
+.matrix-track-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  line-height: 1.05;
+}
+
+.matrix-track-flag {
+  font-size: 0.96rem;
+  line-height: 1;
+}
+
+.matrix-track-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: var(--text-primary);
+}
+
+.matrix-inv-mark {
+  color: #FDE68A;
+  font-size: 0.66rem;
+  line-height: 1;
+}
+
+.season-matrix-table thead th.matrix-col-total {
+  min-width: 52px;
+  width: 52px;
+  padding: 8px 10px 7px;
+  border-left: 1px solid var(--line-strong);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  vertical-align: middle;
+}
+
+.season-matrix-table tbody td {
+  border-bottom: 1px solid var(--line-subtle);
+  padding: 0;
+  height: 44px;
+  vertical-align: middle;
+  background: #131722;
+}
+
+.season-matrix-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.season-matrix-table tbody tr.matrix-row.is-human td {
+  background: #182030;
+}
+
+.season-matrix-table tbody tr.matrix-row.is-me td {
+  background: #12252A;
+}
+
+.season-matrix-table tbody td.matrix-col-driver {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  width: 138px;
+  min-width: 132px;
+  max-width: 146px;
+  padding: 6px 8px 6px 10px;
+  border-right: 1px solid var(--line-strong);
+  box-shadow: 4px 0 10px rgba(0, 0, 0, 0.24);
+  background: #131722;
+}
+
+.season-matrix-table tbody tr.matrix-row.is-human td.matrix-col-driver {
+  background: #182030;
+  box-shadow: inset 3px 0 0 var(--team-color, var(--teal-fl)), 4px 0 10px rgba(0, 0, 0, 0.28);
+}
+
+.season-matrix-table tbody tr.matrix-row.is-me td.matrix-col-driver {
+  background: #12252A;
+  box-shadow: inset 3px 0 0 var(--teal-fl), 4px 0 10px rgba(0, 0, 0, 0.28);
+}
+
+.matrix-driver-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.matrix-driver-flag {
+  font-size: 0.95rem;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.matrix-driver-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+
+.matrix-driver-name {
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.15;
+}
+
+.matrix-driver-team {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  line-height: 1.1;
+}
+
+.matrix-team-bar {
+  width: 3px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--team-color, #888);
+  flex-shrink: 0;
+}
+
+.matrix-team-label {
+  font-size: 0.66rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.season-matrix-table tbody td.matrix-col-result {
+  text-align: center;
+  padding: 3px 2px;
+  min-width: 44px;
+  width: 44px;
+}
+
+.matrix-val {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #D0D7E5;
+  line-height: 1;
+}
+
+.matrix-val.is-p1 {
+  color: #FACC15;
+  font-weight: 900;
+}
+
+.matrix-val.is-p2 {
+  color: #E2E8F0;
+  font-weight: 900;
+}
+
+.matrix-val.is-p3 {
+  color: #E0863B;
+  font-weight: 900;
+}
+
+.matrix-val.is-nonfinish {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+/* Volta mais rápida oficial da corrida (fundo roxo vibrante F1 + preservação de cor de pódio) */
+.matrix-val.is-fl {
+  background: linear-gradient(180deg, #9333EA 0%, #6B21A8 100%);
+  border: 1px solid rgba(216, 180, 254, 0.45);
+  box-shadow: 0 1px 6px rgba(147, 51, 234, 0.4);
+  color: #FFFFFF;
+  font-weight: 900;
+}
+
+.matrix-val.is-fl.is-p1 {
+  color: #FDE047;
+  text-shadow: 0 1px 2px rgba(10, 6, 20, 0.65);
+}
+
+.matrix-val.is-fl.is-p2 {
+  color: #F1F5F9;
+  text-shadow: 0 1px 2px rgba(10, 6, 20, 0.65);
+}
+
+.matrix-val.is-fl.is-p3 {
+  color: #FDBA74;
+  text-shadow: 0 1px 2px rgba(10, 6, 20, 0.75);
+}
+
+.matrix-cell-empty {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: rgba(124, 134, 158, 0.36);
+}
+
+.season-matrix-table tbody td.matrix-col-total {
+  text-align: right;
+  padding: 6px 10px;
+  border-left: 1px solid var(--line-strong);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.88rem;
+  font-weight: 900;
+  color: var(--text-primary);
+  background: #171D2B;
+}
+
+.season-matrix-table tbody tr.matrix-row.is-human td.matrix-col-total {
+  background: #1D2638;
+}
+
+.season-matrix-table tbody tr.matrix-row.is-me td.matrix-col-total {
+  background: #152D33;
+  color: #8CF5EA;
+}
+
+.season-matrix-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 9px 12px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--line-subtle);
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.matrix-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.matrix-legend-swatch {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+}
+
+.matrix-legend-swatch.fl-purple {
+  background: linear-gradient(180deg, #9333EA 0%, #6B21A8 100%);
+  border: 1px solid rgba(216, 180, 254, 0.45);
+}
+
+@media (min-width: 640px), (orientation: landscape) and (min-width: 540px) {
+  .season-matrix-table tbody td {
+    height: 38px;
+  }
+
+  .season-matrix-table tbody td.matrix-col-driver {
+    width: 264px;
+    min-width: 248px;
+    max-width: 296px;
+    padding: 5px 12px;
+  }
+
+  .matrix-driver-wrap {
+    gap: 8px;
+  }
+
+  .matrix-driver-meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1.18fr) minmax(0, 0.82fr);
+    align-items: center;
+    gap: 10px;
+  }
+
+  .matrix-driver-name {
+    font-size: 0.84rem;
+  }
+
+  .matrix-team-bar {
+    height: 14px;
+  }
+
+  .matrix-team-label {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+  }
+}
+
 .participant-pills {
   display: flex;
   gap: 8px;

@@ -2,7 +2,12 @@
 // Fluxo direto: Entrada -> Criar / Entrar por código ou link -> Campeonato (Início, Calendário, Estatísticas, Resultado).
 
 import { TEAMS_2025, DRIVERS_2025, enrichDriverWithTeam, TEAMS_BY_ID } from '../../shared/grid-2025.mjs';
-import { CIRCUITS_CATALOG, OFFICIAL_SEASON_24_IDS, CIRCUITS_BY_ID } from '../../shared/circuits.mjs';
+import {
+  CIRCUITS_CATALOG,
+  OFFICIAL_SEASON_24_IDS,
+  CIRCUITS_BY_ID,
+  getCircuitShortCode
+} from '../../shared/circuits.mjs';
 import {
   RACE_STATUSES,
   calculateDriverRacePoints,
@@ -106,6 +111,7 @@ const uiState = {
   screen: 'entry', // 'entry' | 'create' | 'join' | 'championship'
   activeTab: 'home', // 'home' | 'calendar' | 'stats' | 'submit'
   standingsTab: 'DRIVERS', // 'DRIVERS' | 'CONSTRUCTORS'
+  statsSubTab: 'pilot', // 'pilot' | 'general'
   calendarEditMode: false,
   selectedParticipantId: null,
   selectedCircuitFilterId: '',
@@ -1093,8 +1099,179 @@ function renderCalendarView() {
 }
 
 /* ==========================================================================
-   3. ESTATÍSTICAS INDIVIDUAIS (APENAS PILOTOS HUMANOS)
+   3. ESTATÍSTICAS (POR PILOTO & ESTATÍSTICAS GERAIS)
    ========================================================================== */
+function renderStatsSubTabsHtml() {
+  const isGeneral = uiState.statsSubTab === 'general';
+  return `
+    <div class="stats-subtabs-bar" role="tablist" aria-label="Tipo de estatísticas">
+      <button
+        type="button"
+        role="tab"
+        aria-selected="${!isGeneral ? 'true' : 'false'}"
+        class="stats-subtab-btn ${!isGeneral ? 'active' : ''}"
+        data-action="set-stats-subtab"
+        data-subtab="pilot"
+      >
+        Por piloto
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected="${isGeneral ? 'true' : 'false'}"
+        class="stats-subtab-btn ${isGeneral ? 'active' : ''}"
+        data-action="set-stats-subtab"
+        data-subtab="general"
+      >
+        Estatísticas gerais
+      </button>
+    </div>
+  `;
+}
+
+function renderGeneralSeasonMatrixHtml(data) {
+  const rounds = Array.isArray(data.rounds) ? data.rounds : [];
+  const driversMap = Object.fromEntries((data.drivers || []).map((d) => [d.id, d]));
+  const participantsByDriver = Object.fromEntries(
+    (data.participants || []).map((p) => [p.driverId, p])
+  );
+  const myDriverId = getUserProfile(data).driver?.id || null;
+  const standings = Array.isArray(data.standings) ? data.standings : [];
+
+  const roundMetaList = rounds.map((r) => {
+    const circuit = r.circuit || CIRCUITS_BY_ID[r.circuitId] || null;
+    const isDisputed = r.result?.processingStatus === 'CONFIRMED';
+    const posByDriver = new Map();
+    if (isDisputed && Array.isArray(r.result?.positions)) {
+      for (const pos of r.result.positions) {
+        posByDriver.set(pos.driverId, pos);
+      }
+    }
+    return {
+      round: r,
+      flag: circuit?.flag || '🏁',
+      code: getCircuitShortCode(circuit || r.circuitId),
+      isInverted: Boolean(circuit?.isInverted),
+      label: getCircuitLabel(circuit),
+      isDisputed,
+      posByDriver
+    };
+  });
+
+  if (standings.length === 0) {
+    return `<div class="empty-state"><h3>Nenhum piloto disponível no grid</h3></div>`;
+  }
+
+  return `
+    <div class="season-matrix-card">
+      <div class="season-matrix-scroll">
+        <table class="season-matrix-table" aria-label="Resultados da temporada">
+          <thead>
+            <tr>
+              <th scope="col" class="matrix-col-driver">Piloto</th>
+              ${roundMetaList.map((rm) => `
+                <th
+                  scope="col"
+                  class="matrix-col-track ${rm.isDisputed ? '' : 'is-pending'}"
+                  title="Etapa ${rm.round.roundNumber} · ${escapeHtml(rm.label)}"
+                >
+                  <div class="matrix-track-head">
+                    <span class="matrix-track-flag">${escapeHtml(rm.flag)}</span>
+                    <span class="matrix-track-code">${escapeHtml(rm.code)}${rm.isInverted ? '<span class="matrix-inv-mark" aria-label="Invertida">↺</span>' : ''}</span>
+                  </div>
+                </th>
+              `).join('')}
+              <th scope="col" class="matrix-col-total">TOT</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${standings.map((entry) => {
+              const driver = driversMap[entry.driverId] || null;
+              const participant = participantsByDriver[entry.driverId] || null;
+              const isHuman = Boolean(participant || entry.isParticipant);
+              const isMe = Boolean(myDriverId && entry.driverId === myDriverId);
+              const displayFlag = isHuman ? '🇧🇷' : (entry.flag || driver?.flag || '🏁');
+              const displayName = isHuman
+                ? (participant?.photoName || participant?.name || entry.displayName)
+                : (entry.displayName || driver?.name || entry.driverId);
+              const teamName = entry.teamName || driver?.teamName || '';
+              const teamColor = entry.teamColor || driver?.teamColor || '#888888';
+
+              const rowClasses = ['matrix-row'];
+              if (isHuman) rowClasses.push('is-human');
+              if (isMe) rowClasses.push('is-me');
+
+              return `
+                <tr class="${rowClasses.join(' ')}">
+                  <td class="matrix-col-driver" style="--team-color:${escapeHtml(teamColor)}">
+                    <div class="matrix-driver-wrap">
+                      <span class="matrix-driver-flag">${escapeHtml(displayFlag)}</span>
+                      <div class="matrix-driver-meta">
+                        <span class="matrix-driver-name">${escapeHtml(displayName)}</span>
+                        <span class="matrix-driver-team">
+                          <span class="matrix-team-bar"></span>
+                          <span class="matrix-team-label">${escapeHtml(teamName)}</span>
+                        </span>
+                      </div>
+                    </div>
+                  </td>
+                  ${roundMetaList.map((rm) => {
+                    if (!rm.isDisputed) {
+                      return `<td class="matrix-col-result is-pending"><span class="matrix-cell-empty">–</span></td>`;
+                    }
+                    const pos = rm.posByDriver.get(entry.driverId) || null;
+                    if (!pos) {
+                      return `<td class="matrix-col-result is-pending"><span class="matrix-cell-empty">–</span></td>`;
+                    }
+
+                    const isFl = Boolean(pos.fastestLap && pos.status !== 'DSQ');
+                    const valClasses = ['matrix-val'];
+                    let cellLabel = '–';
+
+                    if (pos.status === 'FINISHED') {
+                      cellLabel = String(pos.finishPosition);
+                      if (pos.finishPosition === 1) valClasses.push('is-p1');
+                      else if (pos.finishPosition === 2) valClasses.push('is-p2');
+                      else if (pos.finishPosition === 3) valClasses.push('is-p3');
+                    } else if (pos.status === 'DNF') {
+                      cellLabel = 'NC';
+                      valClasses.push('is-nonfinish');
+                    } else if (pos.status === 'DSQ' || pos.status === 'DNS') {
+                      cellLabel = pos.status;
+                      valClasses.push('is-nonfinish');
+                    } else {
+                      cellLabel = String(pos.status || '–');
+                      valClasses.push('is-nonfinish');
+                    }
+
+                    if (isFl) {
+                      valClasses.push('is-fl');
+                    }
+
+                    return `
+                      <td class="matrix-col-result">
+                        <span class="${valClasses.join(' ')}"${isFl ? ' title="Volta mais rápida oficial da corrida"' : ''}>${escapeHtml(cellLabel)}</span>
+                      </td>
+                    `;
+                  }).join('')}
+                  <td class="matrix-col-total">${entry.totalPoints}</td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
+      </div>
+      <div class="season-matrix-legend">
+        <span class="matrix-legend-item"><strong style="color:#FACC15">1</strong> Ouro</span>
+        <span class="matrix-legend-item"><strong style="color:#E2E8F0">2</strong> Prata</span>
+        <span class="matrix-legend-item"><strong style="color:#E0863B">3</strong> Bronze</span>
+        <span class="matrix-legend-item"><span class="matrix-legend-swatch fl-purple"></span> Volta mais rápida</span>
+        <span class="matrix-legend-item"><strong>NC</strong> = DNF</span>
+      </div>
+    </div>
+  `;
+}
+
 function renderStatsView() {
   const container = document.getElementById('view-stats');
   const data = getActiveData();
@@ -1103,11 +1280,23 @@ function renderStatsView() {
     return;
   }
 
+  if (uiState.statsSubTab === 'general') {
+    container.innerHTML = `
+      <div class="section-header">
+        <h2 class="section-title">Estatísticas</h2>
+      </div>
+      ${renderStatsSubTabsHtml()}
+      ${renderGeneralSeasonMatrixHtml(data)}
+    `;
+    return;
+  }
+
   const scoringConfig = data.activeChampionship?.scoringConfig || undefined;
   const participants = data.participants || [];
   if (participants.length === 0) {
     container.innerHTML = `
       <div class="section-header"><h2 class="section-title">Estatísticas</h2></div>
+      ${renderStatsSubTabsHtml()}
       <div class="empty-state">
         <h3>Nenhum jogador no grid ainda</h3>
         <button type="button" class="btn btn-sm btn-primary" data-action="open-menu-modal">Escolher assento</button>
@@ -1190,6 +1379,8 @@ function renderStatsView() {
         </select>
       </div>
     </div>
+
+    ${renderStatsSubTabsHtml()}
 
     <div class="participant-pills" role="tablist">
       ${orderedParticipants.map((p) => {
@@ -2270,6 +2461,7 @@ async function enterActiveChampionship(code, { initialSnapshot = null, openInvit
   updateBrowserUrlCode(safeCode);
   uiState.screen = 'championship';
   uiState.activeTab = 'home';
+  uiState.statsSubTab = 'pilot';
   uiState.calendarEditMode = false;
   uiState.selectedParticipantId = null;
   uiState.selectedCircuitFilterId = '';
@@ -2928,6 +3120,11 @@ function wireEvents() {
         );
         break;
       }
+
+      case 'set-stats-subtab':
+        uiState.statsSubTab = actionEl.dataset.subtab === 'general' ? 'general' : 'pilot';
+        renderStatsView();
+        break;
 
       case 'select-stats-participant':
         uiState.selectedParticipantId = actionEl.dataset.participantId;
